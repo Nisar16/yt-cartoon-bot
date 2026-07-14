@@ -1,0 +1,413 @@
+import os
+import subprocess
+import json
+
+# TensorFlow env must be set before any ML worker import (Windows Smart App Control).
+os.environ.setdefault("TF_ENABLE_ONEDNN_OPTS", "0")
+os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "2")
+os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
+os.environ.setdefault("CUDA_VISIBLE_DEVICES", "-1")
+
+
+GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
+
+OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY", "")
+# ==========================================
+# BASE PROJECT PATH
+# ==========================================
+
+BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+# ==========================================
+# STORAGE PATHS
+# ==========================================
+
+STORAGE_DIR = os.path.join(BASE_DIR, "storage")
+DOWNLOADS_DIR = os.path.join(STORAGE_DIR, "downloads")
+CLIPS_DIR = os.path.join(STORAGE_DIR, "clips")
+SHORTS_OUTPUT_DIR = os.path.join(STORAGE_DIR, "shorts_output")
+# Cached Whisper results (workers/transcriber.py) — re-running the bot on
+# a video that's already been transcribed reuses the saved transcript
+# instead of redoing one of the slowest steps in the pipeline from scratch.
+TRANSCRIPTS_DIR = os.path.join(STORAGE_DIR, "transcripts")
+
+# ==========================================
+# QUEUE PATH
+# ==========================================
+
+QUEUE_FILE = os.path.join(BASE_DIR, "queue", "tasks.txt")
+
+# ==========================================
+# DOWNLOAD SETTINGS
+# ==========================================
+
+DOWNLOAD_QUALITY = "best[height<=720]"
+
+# ==========================================
+# DEFAULT SHORT SETTINGS
+# ==========================================
+
+MIN_SHORT_LENGTH = 40
+MAX_SHORT_LENGTH = 60
+
+SHORT_RESOLUTION = (1080, 1920)
+
+# ==========================================
+# CARTOON / ML BACKEND
+# ==========================================
+# toon      — flat LAB cel colors + separate line art (DEFAULT — Tom & Jerry style)
+# clean     — cel-shaded scene + cel face (podcast tuned)
+# animegan2 — AnimeGAN full frame
+# pro       — White-box body + ink polish
+# whitebox  — White-box only
+# hybrid    — White-box scene blend
+# opencv    — fast OpenCV cartoon for the scene
+# Every backend's FACE is stylized the same way regardless of the above —
+# see workers/face_enhance.py (AnimeGAN face_paint_512_v2 portrait model by
+# default; DCT-Net available as an opt-in experiment, see DCTNET_ENABLED). 
+CARTOON_BACKEND = os.getenv("CARTOON_BACKEND", "animegan2")
+
+# Cel cartoon — flat LAB K-means + separate line art (DEFAULT, Tom & Jerry style)
+TOON_COLORS = int(os.getenv("TOON_COLORS", "8"))
+TOON_SAT_BOOST = float(os.getenv("TOON_SAT_BOOST", "1.38"))
+TOON_VAL_BOOST = float(os.getenv("TOON_VAL_BOOST", "1.16"))
+TOON_CANNY_LOW = int(os.getenv("TOON_CANNY_LOW", "88"))
+TOON_CANNY_HIGH = int(os.getenv("TOON_CANNY_HIGH", "168"))
+TOON_TEMPORAL_ALPHA = float(os.getenv("TOON_TEMPORAL_ALPHA", "0.55"))
+TOON_KMEANS_INTERVAL = int(os.getenv("TOON_KMEANS_INTERVAL", "8"))
+TOON_MAX_SIDE = int(os.getenv("TOON_MAX_SIDE", "896"))
+# Legacy aliases (ignored by new pipeline)
+TOON_BODY_COLORS = TOON_COLORS
+TOON_FACE_COLORS = TOON_COLORS
+TOON_INK_STRENGTH = 0.0
+TOON_SHARP = 1.0
+
+# Face enhancement — every backend gets the same treatment: the real source
+# face is re-drawn by a dedicated anime-portrait network, geometry-aligned
+# (rotation/scale-normalized via 5 landmark points) rather than just
+# center-cropped, then composited back with a soft mask (see
+# workers/face_enhance.py). Primary engine is DCT-Net (see
+# workers/dctnet_face_engine.py, settings below); if that's unavailable it
+# falls back to AnimeGAN face_paint_512_v2 on an *aligned* 512 crop (AnimeGANv3
+# portrait convention: 5-point warp + soft mask paste), then square crop if
+# alignment is not possible. Flat
+# K-means color clustering was tried first but a lighting-driven color
+# split is what produced the "sticker"/hard-shadow look — a trained
+# network renders shading, eyes and mouth far more naturally.
+# Not limited to single-host talking-head footage: every face on screen is
+# detected and tracked independently (see MAX_TRACKED_FACES below) and gets
+# this same treatment, and frames with zero faces (b-roll, screen capture,
+# outdoor footage) simply skip face enhancement rather than erroring.
+FACE_ENHANCE_ENABLED = os.getenv("FACE_ENHANCE_ENABLED", "true").lower() in ("1", "true", "yes")
+FACE_OVERLAY_ENABLED = FACE_ENHANCE_ENABLED  # legacy alias
+FACE_PAINT_MODEL = os.getenv("FACE_PAINT_MODEL", "face_paint_512_v2")
+# Legacy — no longer used by the face_paint-based pipeline, kept only so old
+# env files / callers referencing these names don't break.
+FACE_CEL_COLORS = int(os.getenv("FACE_CEL_COLORS", "7"))
+FACE_CEL_SAT_BOOST = float(os.getenv("FACE_CEL_SAT_BOOST", "1.16"))
+FACE_CEL_VAL_BOOST = float(os.getenv("FACE_CEL_VAL_BOOST", "1.06"))
+
+# Pro cartoon scene (body) ink/finish tuning — the face itself is handled by
+# the shared face_enhance cel path above, not a separate AnimeGAN model.
+PRO_CARTOON_INK_STRENGTH = float(os.getenv("PRO_CARTOON_INK_STRENGTH", "0.22"))
+
+# Upscale clips before cartoon — 1280 gives ML full detail from 720p source
+CLIP_UPSCALE_WIDTH = int(os.getenv("CLIP_UPSCALE_WIDTH", "1280"))
+
+# Vertical short layout — fit = show entire frame with letterbox (no edge crop)
+SHORT_LAYOUT = os.getenv("SHORT_LAYOUT", "fit")
+SHORT_PAD_COLOR = os.getenv("SHORT_PAD_COLOR", "black")
+
+# Legacy tall-foreground overlay height (only used if SHORT_LAYOUT=overlay)
+SHORT_FG_HEIGHT = int(os.getenv("SHORT_FG_HEIGHT", "1500"))
+
+# AnimeGANv2 (when CARTOON_BACKEND=animegan2)
+# full_frame    — whole frame, no paste seams (recommended for animegan)
+# center_square — centred square crop (face_paint style)
+ANIMEGAN_MODE = os.getenv("ANIMEGAN_MODE", "full_frame")
+ANIMEGAN_PRETRAINED = os.getenv("ANIMEGAN_PRETRAINED", "paprika")
+# AnimeGAN full-frame resolution. The paprika/face_paint networks were
+# trained at 512px. Running them at 768px adds GPU cost quadratically
+# while delivering minimal quality improvement over 512px — and on an
+# integrated APU with ~512MB shared VRAM it actively makes the per-frame
+# time worse. 512px matches training resolution and is the sweet spot for
+# speed vs. quality on this hardware.
+ANIMEGAN_MAX_SIDE = int(os.getenv("ANIMEGAN_MAX_SIDE", "512"))
+# Higher scene resolution when a large face is on screen — paprika at 512px
+# charcoal-muds cheeks; 640px on a 640×360 talking-head barely costs more
+# GPU time but keeps the base canvas cleaner so face enhance does less work.
+# Threshold 0.025: 640×360 podcast heads are often ~0.030 area fraction.
+ANIMEGAN_SCENE_MAX_SIDE_FACE = int(os.getenv("ANIMEGAN_SCENE_MAX_SIDE_FACE", "640"))
+# Min face-bbox area / frame area to trigger the higher scene resolution.
+# 640×360 podcast frames often land ~0.030; 0.035 never triggered 640px scene.
+ANIMEGAN_FACE_HEAVY_FRAC = float(os.getenv("ANIMEGAN_FACE_HEAVY_FRAC", "0.025"))
+# Face crop inference — face_paint_512_v2 was trained at exactly 512px.
+# Overscaling it hurts both speed and quality.
+ANIMEGAN_FACE_INFER_SIZE = int(os.getenv("ANIMEGAN_FACE_INFER_SIZE", "512"))
+# Batch size for full-frame AnimeGAN. Batch_size=1 means one GPU kernel
+# launch per frame — no pipelining. Even batch=2 roughly halves wall-clock
+# time on GPU (two frames fused into one dispatch) with no extra VRAM cost
+# on this frame size.
+ANIMEGAN_BATCH_SIZE = int(os.getenv("ANIMEGAN_BATCH_SIZE", "2"))
+
+WHITEBOX_MAX_SIDE = int(os.getenv("WHITEBOX_MAX_SIDE", "896"))
+# Resolution cap used specifically by the pro backend's White-box scene pass.
+# WHITEBOX_MAX_SIDE governs the whitebox-only backend (standalone) and the
+# hybrid backend. The pro backend uses this separate, lower cap because it
+# runs White-box AND AnimeGAN face in the same pipeline — lower scene
+# resolution barely affects visual quality (White-box edge art is most
+# visible on large structural shapes: jacket, chair, background), but
+# the time scales roughly with the square of the edge length, so 512 vs
+# 720 is ~2x faster for White-box alone. Combined with WHITEBOX_SCENE_INTERVAL
+# this makes the scene pass negligible vs the face pass (the real bottleneck).
+PRO_WHITEBOX_MAX_SIDE = int(os.getenv("PRO_WHITEBOX_MAX_SIDE", "512"))
+WHITEBOX_MODEL_DIR = os.path.join(STORAGE_DIR, "models", "whitebox")
+
+# DCT-Net (Alibaba DAMO) — geometry-aware face engine (see
+# workers/dctnet_face_engine.py). DEFAULT OFF: its 5-point alignment has
+# produced a washed-out/"hollow" face on real test footage that a color
+# harmonization pass didn't fix, pointing at a deeper alignment/crop-framing
+# issue rather than just color. Needs debugging with actual execution
+# access before it's trustworthy as the default. Opt in with
+# DCTNET_ENABLED=true once that's done — everything else in the face
+# pipeline (fallback, per-backend tuning) is already wired to support it.
+DCTNET_ENABLED = os.getenv("DCTNET_ENABLED", "false").lower() in ("1", "true", "yes")
+DCTNET_MODEL_DIR = os.path.join(STORAGE_DIR, "models", "dctnet")
+
+# Legacy — hybrid's face is now handled by the shared cel face_enhance path
+# (see workers/face_enhance.py), which no longer takes a blend-strength knob.
+CARTOON_HYBRID_FACE_BLEND = float(os.getenv("CARTOON_HYBRID_FACE_BLEND", "0.88"))
+
+# ==========================================
+# PERFORMANCE (same output quality, less wasted work)
+# ==========================================
+# Keep ML models loaded between shorts in one run (big speedup for multi-clip videos)
+REUSE_CARTOON_MODELS = os.getenv("REUSE_CARTOON_MODELS", "true").lower() in ("1", "true", "yes")
+
+# Face bbox refresh interval — mask smoothing hides occasional skips
+FACE_DETECT_INTERVAL = int(os.getenv("FACE_DETECT_INTERVAL", "2"))
+
+# Cartoonize every face on screen, not just one — needed for interviews,
+# co-hosted podcasts, group vlogs, reaction cams, etc. (any content that
+# isn't a single talking head). Each tracked face gets its own independent
+# stylization pass and its own frame-to-frame smoothing slot.
+MAX_TRACKED_FACES = int(os.getenv("MAX_TRACKED_FACES", "4"))
+
+# Pixel-accurate face/hair segmentation (MediaPipe multiclass selfie
+# segmenter, see workers/face_segmentation.py) refines the landmark-oval
+# face mask to the real hairline/jaw silhouette instead of an ellipse
+# approximation — this is what a fixed-expand oval structurally can't do,
+# and is the root of the halo/hair-boundary artifacts chased through many
+# rounds of color-based tuning. Refreshed on the same cadence as face
+# detection (FACE_DETECT_INTERVAL), not every frame, since it's a heavier
+# model; degrades gracefully to oval-only masks if it fails to load.
+FACE_SEGMENTATION_ENABLED = os.getenv("FACE_SEGMENTATION_ENABLED", "true").lower() in ("1", "true", "yes")
+
+# Cap inference size to source resolution (avoid upscaling work inside ML)
+ADAPTIVE_ML_MAX_SIDE = os.getenv("ADAPTIVE_ML_MAX_SIDE", "true").lower() in ("1", "true", "yes")
+
+# White-box (TensorFlow) has no GPU path on native Windows regardless of
+# what GPU is installed — TF >= 2.11 dropped native-Windows CUDA support
+# entirely, and unlike PyTorch (which gets DirectML acceleration here via
+# torch-directml), there is no equivalent drop-in for this TF version. A
+# full CNN forward pass at WHITEBOX_MAX_SIDE on CPU is therefore the single
+# most expensive step per frame in the pro/whitebox/hybrid backends.
+# Podcast/talking-head footage has a near-static camera and background, so
+# reusing the last stylized scene for a couple of frames instead of
+# rerunning the network every single frame is imperceptible — the face
+# (what actually visibly moves frame to frame) is still restylized fresh
+# every single frame regardless, completely independent of this cache (see
+# workers/face_enhance.py). Automatically overridden back to every-frame
+# the instant real motion or a scene cut is detected (see
+# workers/whitebox_engine.py:stylize_frame_whitebox_cached), so panning,
+# handheld footage, or fast-cut b-roll isn't affected. Set to 1 to disable
+# (always fresh, slowest/safest).
+# Raised from 3 to 5: at 25fps, 5-frame reuse = max 0.2s of frozen background,
+# completely imperceptible on a talking-head where the camera and scene are
+# static. Motion detection still forces an immediate fresh pass on any real
+# movement (pan, cut, speaker shift) so this only ever skips genuinely
+# identical or near-identical frames.
+WHITEBOX_SCENE_INTERVAL = int(os.getenv("WHITEBOX_SCENE_INTERVAL", "5"))
+
+# AnimeGAN full-frame pass motion-aware caching — same idea as
+# WHITEBOX_SCENE_INTERVAL but for the animegan2 / toon full-frame GPU
+# pass. On a talking-head podcast at 25fps, consecutive frames are
+# near-identical; running a ~460ms GPU forward pass on every single frame
+# is the dominant cost. Reusing the last result for up to this many frames
+# when motion is below threshold gives a direct N× speedup on static
+# footage, and automatically falls back to per-frame rendering the moment
+# real camera motion or a cut is detected. Set to 1 to always render
+# every frame (slowest, maximum quality).
+ANIMEGAN_SCENE_INTERVAL = int(os.getenv("ANIMEGAN_SCENE_INTERVAL", "3"))
+
+# White-box CAN run via ONNX Runtime's DirectML execution provider on the
+# GPU (see workers/whitebox_engine.py), but that means sharing the GPU
+# with the AnimeGAN face model (PyTorch-DirectML) — two independent
+# DirectML runtimes with two independent memory pools on the same device.
+# On integrated/shared-VRAM GPUs (e.g. ~512MB reported) this has proven
+# unreliable in practice — both a clean out-of-memory and a full GPU
+# device-hang/reset were observed in real renders even after capping
+# resolution and tuning memory arenas. The pipeline recovers from either
+# (falls back to CPU automatically, never crashes the render), but
+# recovering from an unstable GPU is strictly worse than not destabilizing
+# it in the first place. Default is therefore OFF: White-box runs on CPU
+# TensorFlow (still sped up by WHITEBOX_SCENE_INTERVAL above), and
+# AnimeGAN keeps sole, stable use of the GPU for the face. Set to "true"
+# to opt back in — worth trying on a discrete GPU with real VRAM headroom
+# (several GB free), where the two runtimes are far less likely to
+# collide.
+WHITEBOX_ONNX_GPU_ENABLED = os.getenv("WHITEBOX_ONNX_GPU_ENABLED", "false").lower() in ("1", "true", "yes")
+
+# Resolution used ONLY when White-box is actually running on the GPU via
+# ONNX Runtime/DirectML — independent from WHITEBOX_MAX_SIDE, which still
+# governs the CPU TensorFlow path (used whenever the GPU path is disabled
+# or has fallen back). Integrated/APU GPUs report very little dedicated
+# VRAM (e.g. ~512MB), and a CNN's memory use scales roughly with the
+# square of resolution, so this needs to be meaningfully smaller than the
+# CPU default (896) to leave headroom for AnimeGAN's face model sharing
+# the same GPU. Lower this further (e.g. 512) if OOM warnings persist.
+WHITEBOX_GPU_MAX_SIDE = int(os.getenv("WHITEBOX_GPU_MAX_SIDE", "640"))
+
+# High-quality temp clip (CRF 0 is lossless but very slow; 10 is visually identical for ML input)
+TEMP_CLIP_CRF = int(os.getenv("TEMP_CLIP_CRF", "10"))
+
+# Whisper — best_of>1 re-runs decode N times with no benefit for highlight detection
+WHISPER_MODEL = os.getenv("WHISPER_MODEL", "base")
+WHISPER_BEST_OF = int(os.getenv("WHISPER_BEST_OF", "1"))
+
+# FFmpeg encode settings
+FFMPEG_PRESET = os.getenv("FFMPEG_PRESET", "medium")
+FINAL_CRF = int(os.getenv("FINAL_CRF", "15"))
+CARTOON_ENCODE_CRF = int(os.getenv("CARTOON_ENCODE_CRF", "14"))
+CARTOON_ENCODE_PRESET = os.getenv("CARTOON_ENCODE_PRESET", "medium")
+
+
+def effective_ml_max_side(width: int, height: int, configured_max: int) -> int:
+    """Don't infer above source longest edge — saves GPU/CPU with no detail loss."""
+    if not ADAPTIVE_ML_MAX_SIDE or width <= 0 or height <= 0:
+        return configured_max
+    longest = max(width, height)
+    capped = min(configured_max, longest)
+    return max(256, (capped // 8) * 8)
+
+# ==========================================
+# INTELLIGENCE SETTINGS (NEW)
+# ==========================================
+
+# Manual skip (user-controlled)
+INTRO_SKIP_SECONDS = 196
+OUTRO_SKIP_SECONDS = 180
+
+# Modes:
+# "sequential" → cut video in order
+# "smart" → use AI/text logic
+# HIGHLIGHT_MODE = "sequential"
+HIGHLIGHT_MODE = "smart"
+
+# ==========================================
+# SYSTEM SETTINGS
+# ==========================================
+
+DELETE_SOURCE_AFTER_PROCESSING = True
+MAX_CLIPS_PER_VIDEO = 10
+
+
+# ==========================================================
+# VIDEO ANALYSIS UTILITIES
+# ==========================================================
+
+def get_video_info(video_path):
+
+    cmd = [
+        "ffprobe",
+        "-v", "quiet",
+        "-print_format", "json",
+        "-show_format",
+        "-show_streams",
+        video_path
+    ]
+
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    data = json.loads(result.stdout)
+
+    duration = float(data["format"]["duration"])
+
+    width, height = None, None
+
+    for stream in data["streams"]:
+        if stream["codec_type"] == "video":
+            width = stream.get("width")
+            height = stream.get("height")
+            break
+
+    return {
+        "duration": duration,
+        "width": width,
+        "height": height
+    }
+
+
+# ==========================================================
+# DYNAMIC SETTINGS
+# ==========================================================
+
+def get_clip_limits(video_duration):
+
+    if video_duration < 600:
+        return 5
+    elif video_duration < 1200:
+        return 8
+    elif video_duration < 2400:
+        return 10
+    else:
+        return 15
+
+
+def get_short_length(video_duration):
+
+    if video_duration < 600:
+        return (40, 58)
+    elif video_duration < 1800:
+        return (50, 58)
+    else:
+        return (60, 58)
+
+
+def get_resolution(video_height):
+
+    if video_height is None:
+        return SHORT_RESOLUTION
+
+    if video_height >= 1080:
+        return (1080, 1920)
+    elif video_height >= 720:
+        return (900, 1600)
+    else:
+        return (720, 1280)
+
+
+# ==========================================================
+# MAIN PIPELINE SETTINGS
+# ==========================================================
+
+def generate_video_settings(video_path):
+
+    info = get_video_info(video_path)
+
+    duration = info["duration"]
+    height = info["height"]
+
+    min_short, max_short = get_short_length(duration)
+
+    return {
+        "duration": duration,
+        "max_clips": get_clip_limits(duration),
+        "min_short_length": min_short,
+        "max_short_length": max_short,
+        "resolution": get_resolution(height),
+
+        # 👇 NEW USER-CONTROLLED SETTINGS
+        "intro_skip": INTRO_SKIP_SECONDS,
+        "outro_skip": OUTRO_SKIP_SECONDS,
+        "mode": HIGHLIGHT_MODE
+    }

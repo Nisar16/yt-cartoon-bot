@@ -1,0 +1,156 @@
+import cv2
+import numpy as np
+
+
+def cartoonify_video(input_video, output_video):
+
+    cap = cv2.VideoCapture(input_video)
+
+    fps = cap.get(cv2.CAP_PROP_FPS)
+
+    width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+    height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+
+    fourcc = cv2.VideoWriter_fourcc(*'mp4v')
+
+    out = cv2.VideoWriter(
+        output_video,
+        fourcc,
+        fps,
+        (width, height)
+    )
+
+    while True:
+
+        ret, frame = cap.read()
+
+        if not ret:
+            break
+
+        # ==========================================
+        # SOFT SMOOTHING
+        # ==========================================
+
+        smooth = cv2.bilateralFilter(
+            frame,
+            7,
+            60,
+            60
+        )
+
+        # ==========================================
+        # COLOR REDUCTION
+        # ==========================================
+
+        div = 48
+
+        cartoon = smooth // div * div + div // 2
+
+        # ==========================================
+        # VERY SOFT EDGES
+        # ==========================================
+
+        gray = cv2.cvtColor(
+            frame,
+            cv2.COLOR_BGR2GRAY
+        )
+
+        gray = cv2.GaussianBlur(
+            gray,
+            (5, 5),
+            0
+        )
+
+        edges = cv2.Canny(
+            gray,
+            120,
+            180
+        )
+
+        # thin edges
+        edges = cv2.dilate(
+            edges,
+            np.ones((1, 1), np.uint8),
+            iterations=1
+        )
+
+        edges = cv2.bitwise_not(edges)
+
+        edges = cv2.cvtColor(
+            edges,
+            cv2.COLOR_GRAY2BGR
+        )
+
+        # ==========================================
+        # LIGHT EDGE BLENDING
+        # ==========================================
+
+        cartoon_edges = cv2.addWeighted(
+            cartoon,
+            0.92,
+            edges,
+            0.08,
+            0
+        )
+
+        # ==========================================
+        # SATURATION BOOST
+        # ==========================================
+
+        hsv = cv2.cvtColor(
+            cartoon_edges,
+            cv2.COLOR_BGR2HSV
+        )
+
+        hsv[:, :, 1] = np.clip(
+            hsv[:, :, 1] * 1.10,
+            0,
+            255
+        )
+
+        cartoon_edges = cv2.cvtColor(
+            hsv,
+            cv2.COLOR_HSV2BGR
+        )
+
+        # ==========================================
+        # SOFT GLOW
+        # ==========================================
+
+        glow = cv2.GaussianBlur(
+            cartoon_edges,
+            (0, 0),
+            1.5
+        )
+
+        cartoon_edges = cv2.addWeighted(
+            cartoon_edges,
+            0.92,
+            glow,
+            0.08,
+            0
+        )
+
+        # ==========================================
+        # 🔥 SECRET SAUCE
+        # BLEND ORIGINAL + CARTOON
+        # ==========================================
+
+        final = cv2.addWeighted(
+            frame,
+            0.35,
+            cartoon_edges,
+            0.65,
+            0
+        )
+
+        # ==========================================
+        # WRITE FRAME
+        # ==========================================
+
+        out.write(final)
+
+    cap.release()
+    out.release()
+
+    print("Premium cartoon video created:", output_video)

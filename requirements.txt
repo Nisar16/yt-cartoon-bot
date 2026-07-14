@@ -1,0 +1,43 @@
+# Core pipeline
+opencv-python>=4.8.0,<5.0.0
+numpy>=1.24.0
+
+# AnimeGANv2 + PyTorch (CPU/CUDA). For AMD GPU on Windows use scripts/setup_amd_gpu.ps1
+torch>=2.0.0
+torchvision>=0.15.0
+# torch-directml is installed by setup_amd_gpu.ps1 (dev builds on PyPI, not pinned here)
+
+# Pro cartoon (default backend)
+tensorflow>=2.12.0
+huggingface_hub>=0.20.0
+mediapipe>=0.10.0
+
+# White-box GPU inference on native Windows (workers/whitebox_engine.py) —
+# TensorFlow itself has no GPU backend on native Windows for TF >= 2.11
+# (no CUDA, and the old tensorflow-directml-plugin is discontinued and
+# Python-3.10-only). Microsoft's actively maintained replacement is ONNX
+# Runtime's DirectML execution provider: the White-box SavedModel is
+# converted to ONNX once (cached on disk) and then run through
+# onnxruntime-directml on the GPU instead of TensorFlow on the CPU.
+# Optional: if either package is missing or the conversion fails for any
+# reason, whitebox_engine.py transparently falls back to the CPU
+# TensorFlow path that already works today.
+tf2onnx>=1.16.0
+onnxruntime-directml>=1.17.0
+
+# DCT-Net face engine (workers/dctnet_face_engine.py) — geometry-aware
+# anime-portrait model for sharp faces. Base package only (no [cv]/[nlp]
+# extras needed); used solely to download the model files, inference runs
+# via plain TensorFlow in an isolated worker process. Optional: if not
+# installed, face_enhance.py automatically falls back to AnimeGAN.
+modelscope>=1.9.0
+
+# Video download (workers/downloader.py)
+yt-dlp>=2024.1.0
+
+# Transcription (workers/transcriber.py)
+openai-whisper>=20231117
+
+# Metadata / SEO title-description generation (workers/metadata_generator.py)
+groq>=0.9.0
+openai>=1.0.0
