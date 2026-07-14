@@ -1,0 +1,2 @@
+storage/downloads/*.mp4 filter=lfs diff=lfs merge=lfs -text
+storage/temp_clips/*.mp4 filter=lfs diff=lfs merge=lfs -text

@@ -23,15 +23,9 @@ token.pickle
 cookies.txt
 *.pickle
 
-# Generated / local media
-test.mp4
-
-# Large runtime storage (re-downloaded on use)
-storage/downloads/
-storage/temp_clips/
+# Empty / cache-only paths
 storage/clips/
-storage/shorts_output/
-storage/models/
+storage/models/**/.cache/
 
 # IDE / OS
 .idea/
