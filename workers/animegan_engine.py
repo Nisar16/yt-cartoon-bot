@@ -1,5 +1,5 @@
 """
-AnimeGANv2 — single-pass full-frame cartoon (no crop paste, no mouth refine).
+AnimeGANv2 â€” single-pass full-frame cartoon (no crop paste, no mouth refine).
 
 Crop/paste/refine caused horizontal seams and ghost mouths on landscape video.
 Use whitebox backend for podcast clips with face blending; animegan2 (default) for clean full-frame cartoon.
@@ -20,12 +20,10 @@ import torch
 
 from config.settings import (
     ANIMEGAN_BATCH_SIZE,
-    ANIMEGAN_FACE_HEAVY_FRAC,
     ANIMEGAN_MAX_SIDE,
     ANIMEGAN_MODE,
     ANIMEGAN_PRETRAINED,
     ANIMEGAN_SCENE_INTERVAL,
-    ANIMEGAN_SCENE_MAX_SIDE_FACE,
     BASE_DIR,
     REUSE_CARTOON_MODELS,
 )
@@ -49,10 +47,10 @@ KNOWN_WEIGHTS = {
 _model_cache: dict[str, Generator] = {}
 
 # Set once if the GPU device ever fails mid-run (OOM, driver reset, another
-# DirectML consumer — e.g. the White-box ONNX session — corrupting the
+# DirectML consumer â€” e.g. the White-box ONNX session â€” corrupting the
 # shared device, etc.). Once tripped, every subsequent call runs on CPU
 # instead of retrying a GPU that has already proven unreliable this
-# process — a single bad frame should degrade to "slower" for the rest of
+# process â€” a single bad frame should degrade to "slower" for the rest of
 # the video, never crash a multi-hour render outright.
 _gpu_broken = False
 
@@ -94,7 +92,7 @@ def load_generator(pretrained: str | None = None) -> Generator:
     device = get_device()
     model  = Generator().to(device).eval()
     print(f"  Loading AnimeGANv2: {name} ({describe_torch_device()})...")
-    # Load on CPU first — DirectML breaks when map_location is a device object.
+    # Load on CPU first â€” DirectML breaks when map_location is a device object.
     state = torch.hub.load_state_dict_from_url(
         KNOWN_WEIGHTS[name], map_location="cpu", progress=True
     )
@@ -115,7 +113,7 @@ def _tensor_to_bgr(tensor: torch.Tensor, out_w: int, out_h: int) -> np.ndarray:
         img = tensor.squeeze(0).permute(1, 2, 0).detach().cpu().numpy()
     except RuntimeError as exc:
         # GPU device-lost can surface here (after _run_model returns a
-        # tensor that can't be moved to CPU) — treat it the same way.
+        # tensor that can't be moved to CPU) â€” treat it the same way.
         print(f"  [WARN] GPU tensor readback failed ({str(exc)[:120]}); "
               f"switching to CPU for the rest of this run.")
         _gpu_broken = True
@@ -128,55 +126,104 @@ def _tensor_to_bgr(tensor: torch.Tensor, out_w: int, out_h: int) -> np.ndarray:
     return bgr
 
 
+_scene_clahe_clip: float | None = None
+_scene_clahe: cv2.CLAHE | None = None
+
+
 def _prepare_frame_for_animegan_scene(
-    bgr: np.ndarray, *, clahe_clip: float = 2.2
-) -> np.ndarray:
-    """
-    Flatten harsh studio lighting before full-frame paprika.
-
-    Directional key light blows one cheek to L≈200 and drops the shadow cheek
-    to L≈50; paprika turns that into charcoal mud on faces.  A gentle global
-    CLAHE evens the source so the scene pass and face_paint share similar tone.
-    """
-    lab = cv2.cvtColor(bgr, cv2.COLOR_BGR2LAB)
-    clahe = cv2.createCLAHE(clipLimit=float(clahe_clip), tileGridSize=(8, 8))
-    lab[:, :, 0] = clahe.apply(lab[:, :, 0])
-    return cv2.cvtColor(lab, cv2.COLOR_LAB2BGR)
-
-
-def _primary_face_area_frac(
-    faces: list[dict[int, tuple[int, int]]], h: int, w: int
-) -> float:
-    if not faces:
-        return 0.0
-    lm = faces[0]
-    xs = [p[0] for p in lm.values()]
-    ys = [p[1] for p in lm.values()]
-    if not xs:
-        return 0.0
-    return float(max(xs) - min(xs)) * float(max(ys) - min(ys)) / float(h * w)
-
-
-def _scene_max_side_for_frame(
     bgr: np.ndarray,
-    faces: list[dict[int, tuple[int, int]]],
     *,
-    apply_face_enhance: bool,
-    harsh_lighting: bool = False,
-) -> int:
-    """Use a higher paprika resolution on talking-head frames with large faces."""
-    base = ANIMEGAN_MAX_SIDE
-    if not apply_face_enhance:
-        return base
+    clahe_clip: float | None = None,
+    gamma: float | None = None,
+) -> np.ndarray:
+    """Mild global lighting + optional face-region shadow lift before paprika.
+
+    Heavy full-frame CLAHE washes walls while cheek shadows stay harsh.
+    Prefer FACE_REGION_PRELIFT for faces; keep scene CLAHE low.
+    """
+    try:
+        from config.settings import ANIMEGAN_SCENE_CLAHE, ANIMEGAN_SCENE_GAMMA
+
+        if clahe_clip is None:
+            clahe_clip = float(ANIMEGAN_SCENE_CLAHE)
+        if gamma is None:
+            gamma = float(ANIMEGAN_SCENE_GAMMA)
+    except Exception:
+        if clahe_clip is None:
+            clahe_clip = 0.9
+        if gamma is None:
+            gamma = 1.05
+
+    out = bgr
+    if clahe_clip is not None and float(clahe_clip) > 0:
+        global _scene_clahe_clip, _scene_clahe
+        clip = float(clahe_clip)
+        if _scene_clahe is None or _scene_clahe_clip != clip:
+            _scene_clahe = cv2.createCLAHE(clipLimit=clip, tileGridSize=(8, 8))
+            _scene_clahe_clip = clip
+        lab = cv2.cvtColor(out, cv2.COLOR_BGR2LAB)
+        lab[:, :, 0] = _scene_clahe.apply(lab[:, :, 0])
+        out = cv2.cvtColor(lab, cv2.COLOR_LAB2BGR)
+
+    g = float(gamma or 1.0)
+    if abs(g - 1.0) > 0.02:
+        inv = 1.0 / max(0.05, g)
+        table = np.array(
+            [((i / 255.0) ** inv) * 255.0 for i in range(256)], dtype=np.uint8
+        )
+        out = cv2.LUT(out, table)
+
+    try:
+        from config.settings import FACE_REGION_PRELIFT
+
+        if FACE_REGION_PRELIFT:
+            out = _prelift_face_regions(out)
+    except Exception:
+        pass
+    return out
+
+
+def _prelift_face_regions(bgr: np.ndarray) -> np.ndarray:
+    """Apply fix_face_lighting inside soft face ovals on the full frame."""
+    try:
+        from workers.face_cartoon_overlay import _face_oval_mask, detect_all_faces
+        from workers.face_restore import fix_face_lighting
+    except Exception:
+        return bgr
+
+    faces = detect_all_faces(bgr)
+    if not faces:
+        return bgr
+
     h, w = bgr.shape[:2]
-    if harsh_lighting or _primary_face_area_frac(faces, h, w) >= ANIMEGAN_FACE_HEAVY_FRAC:
-        return max(base, ANIMEGAN_SCENE_MAX_SIDE_FACE)
-    return base
-
-
-def _restore_source_faces_on_canvas(canvas: np.ndarray, source: np.ndarray) -> np.ndarray:
-    """Deprecated — restoring the real photo face killed the cartoon look."""
-    return canvas
+    out = bgr.copy()
+    for lm in faces:
+        soft, hard = _face_oval_mask(h, w, lm, expand=1.12)
+        if hard.max() == 0:
+            continue
+        ys, xs = np.where(hard > 0)
+        if len(xs) < 40:
+            continue
+        x1, x2 = int(xs.min()), int(xs.max()) + 1
+        y1, y2 = int(ys.min()), int(ys.max()) + 1
+        pad_x = int((x2 - x1) * 0.12)
+        pad_y = int((y2 - y1) * 0.15)
+        x1, y1 = max(0, x1 - pad_x), max(0, y1 - pad_y)
+        x2, y2 = min(w, x2 + pad_x), min(h, y2 + pad_y)
+        crop = out[y1:y2, x1:x2]
+        if crop.size == 0:
+            continue
+        lifted = fix_face_lighting(crop)
+        mask = soft[y1:y2, x1:x2].astype(np.float32) / 255.0
+        if mask.shape[:2] != lifted.shape[:2]:
+            continue
+        a3 = mask[..., None]
+        blended = (
+            crop.astype(np.float32) * (1.0 - a3)
+            + lifted.astype(np.float32) * a3
+        )
+        out[y1:y2, x1:x2] = np.clip(blended, 0, 255).astype(np.uint8)
+    return out
 
 
 def stylize_full_frame(
@@ -185,9 +232,11 @@ def stylize_full_frame(
     device: torch.device,
     max_side: int | None = None,
 ) -> np.ndarray:
-    """One model, whole frame — no seams."""
+    """One model, whole frame â€” no seams."""
     if _gpu_broken:
         device = torch.device("cpu")
+    # Normalize lighting before paprika so dark podcast frames don't charcoal.
+    bgr = _prepare_frame_for_animegan_scene(bgr)
     max_side = max_side or ANIMEGAN_MAX_SIDE
     h, w     = bgr.shape[:2]
     scale    = max_side / max(h, w)
@@ -206,11 +255,11 @@ def stylize_full_frame(
 # --------------------------------------------------------------------------
 # A full AnimeGAN GPU forward pass costs ~460 ms on an integrated APU.
 # For talking-head podcast footage at 25 fps, consecutive frames are
-# near-identical — reusing the last stylized result when motion is low
-# gives a direct ANIMEGAN_SCENE_INTERVAL× speedup (e.g. 3× = ~150 ms/frame
+# near-identical â€” reusing the last stylized result when motion is low
+# gives a direct ANIMEGAN_SCENE_INTERVALÃ— speedup (e.g. 3Ã— = ~150 ms/frame
 # effective) without any perceptible quality change, because the difference
 # between cartoon frame N and N+1 is invisible at that cadence.
-# Motion is detected from a tiny 64×36 downsampled grayscale diff — fast
+# Motion is detected from a tiny 64Ã—36 downsampled grayscale diff â€” fast
 # enough to be negligible, sensitive enough to catch actual camera moves
 # and hard cuts immediately.
 
@@ -240,7 +289,7 @@ def stylize_full_frame_cached(
     Returns the cached result when the scene is static enough; forces a
     fresh GPU call when real motion or a cut is detected or when
     ANIMEGAN_SCENE_INTERVAL frames have passed since the last render.
-    Face enhancement is NOT applied here — the caller is responsible for
+    Face enhancement is NOT applied here â€” the caller is responsible for
     running enhance_cartoon_face on top so the face always gets the latest
     source frame even when the background is cached."""
     global _frame_cache_result, _frame_cache_small, _frame_cache_tick
@@ -297,7 +346,7 @@ def stylize_full_frame_batch(
     device: torch.device,
     max_side: int | None = None,
 ) -> list[np.ndarray]:
-    """Batch full-frame stylize — faster on GPU when batch_size > 1."""
+    """Batch full-frame stylize â€” faster on GPU when batch_size > 1."""
     if not frames:
         return []
     if len(frames) == 1:
@@ -339,7 +388,7 @@ def stylize_patch(
     device: torch.device,
     infer_size: int = 512,
 ) -> np.ndarray:
-    """Run AnimeGAN on a face/head crop only — much faster than full-frame."""
+    """Run AnimeGAN on a face/head crop only â€” much faster than full-frame."""
     if _gpu_broken:
         device = torch.device("cpu")
     out_h, out_w = bgr.shape[:2]
@@ -354,28 +403,6 @@ def stylize_patch(
     return styled
 
 
-def _polish_animegan_scene(
-    bgr: np.ndarray, faces: list[dict[int, tuple[int, int]]]
-) -> np.ndarray:
-    """Flatten jacket/background wrinkles while keeping the cel face untouched."""
-    if not faces:
-        return bgr
-    from workers.cartoon_clarity import apply_clean_cartoon_finish
-    from workers.face_enhance import build_face_protect_mask
-
-    h, w = bgr.shape[:2]
-    protect = build_face_protect_mask(faces, h, w, expand=1.16)
-    return apply_clean_cartoon_finish(
-        bgr,
-        protect,
-        flat_strength=0.28,
-        edge_strength=0.11,
-        sat_boost=1.07,
-        face_sharp=1.35,
-        body_sharp=1.48,
-    )
-
-
 class AnimeganStylizer:
     def __init__(self, pretrained: str | None = None) -> None:
         self.device = get_device()
@@ -384,80 +411,60 @@ class AnimeganStylizer:
         print(f"  AnimeGAN mode={self.mode} weights={pretrained or ANIMEGAN_PRETRAINED}")
 
     def stylize(self, bgr: np.ndarray, *, apply_face_enhance: bool = True) -> np.ndarray:
+        if self.mode == "center_square":
+            out = stylize_center_square(bgr, self.model, self.device)
+        else:
+            # Use cached version â€” saves GPU call on static/talking-head frames.
+            # Face enhance always runs on top with the current source frame so
+            # faces are never stale even when the background is cached.
+            out = stylize_full_frame_cached(bgr, self.model, self.device)
+        if not apply_face_enhance:
+            return out
         from workers.face_cartoon_overlay import begin_frame, end_frame
+        from workers.face_enhance import enhance_cartoon_face
 
         faces = begin_frame(bgr)
         try:
-            scene_src = _prepare_frame_for_animegan_scene(bgr)
-            harsh_lighting = False
-            if apply_face_enhance and faces:
-                from workers.face_cartoon_overlay import _face_oval_mask
-                from workers.face_enhance import _face_has_harsh_lighting
-
-                _, face_hard = _face_oval_mask(bgr.shape[0], bgr.shape[1], faces[0], expand=1.08)
-                harsh_lighting = _face_has_harsh_lighting(scene_src, face_hard)
-            scene_max_side = _scene_max_side_for_frame(
-                bgr, faces, apply_face_enhance=apply_face_enhance, harsh_lighting=harsh_lighting
-            )
-            if self.mode == "center_square":
-                out = stylize_center_square(scene_src, self.model, self.device)
-            elif apply_face_enhance:
-                # Cached scene frames drift from current landmarks while the
-                # face still moves (mouth/head micro-motion), producing mud
-                # patches when enhance_cartoon_face runs on a stale canvas.
-                out = stylize_full_frame(
-                    scene_src, self.model, self.device, max_side=scene_max_side
-                )
-            else:
-                out = stylize_full_frame_cached(scene_src, self.model, self.device)
-            if not apply_face_enhance:
-                return out
-            from workers.face_enhance import enhance_cartoon_face
-
-            out = enhance_cartoon_face(
-                out, scene_src, "animegan2", source_is_scene_prep=True
-            )
-            return _polish_animegan_scene(out, faces)
+            enhanced = enhance_cartoon_face(out, bgr, "animegan2")
+            return _maybe_style_harmonize(enhanced, faces)
         finally:
             end_frame()
 
     def stylize_batch(self, frames: list[np.ndarray]) -> list[np.ndarray]:
         if self.mode == "center_square":
             return [self.stylize(f) for f in frames]
-        # For batch mode, use cached per-frame calls — batching and caching
+        # For batch mode, use cached per-frame calls â€” batching and caching
         # are mutually exclusive (you can't batch-skip), and for this hardware
         # the cache savings (whole GPU call avoided) beat batch dispatch gains.
         from workers.face_cartoon_overlay import begin_frame, end_frame
         from workers.face_enhance import enhance_cartoon_face
         results = []
         for src in frames:
+            out = stylize_full_frame_cached(src, self.model, self.device)
             faces = begin_frame(src)
             try:
-                scene_src = _prepare_frame_for_animegan_scene(src)
-                harsh_lighting = False
-                if faces:
-                    from workers.face_cartoon_overlay import _face_oval_mask
-                    from workers.face_enhance import _face_has_harsh_lighting
-
-                    _, face_hard = _face_oval_mask(src.shape[0], src.shape[1], faces[0], expand=1.08)
-                    harsh_lighting = _face_has_harsh_lighting(scene_src, face_hard)
-                scene_max_side = _scene_max_side_for_frame(
-                    src, faces, apply_face_enhance=True, harsh_lighting=harsh_lighting
-                )
-                out = stylize_full_frame(
-                    scene_src, self.model, self.device, max_side=scene_max_side
-                )
-                results.append(
-                    _polish_animegan_scene(
-                        enhance_cartoon_face(
-                            out, scene_src, "animegan2", source_is_scene_prep=True
-                        ),
-                        faces,
-                    )
-                )
+                enhanced = enhance_cartoon_face(out, src, "animegan2")
+                results.append(_maybe_style_harmonize(enhanced, faces))
             finally:
                 end_frame()
         return results
+
+
+def _maybe_style_harmonize(bgr, faces):
+    """Optional post-face polish. Off by default — full harmonizer can mush faces."""
+    try:
+        from config.settings import STYLE_HARMONIZER_ENABLED
+    except Exception:
+        return bgr
+    if not STYLE_HARMONIZER_ENABLED or not faces:
+        return bgr
+    try:
+        from workers.style_harmonizer import harmonize_animegan_frame
+
+        return harmonize_animegan_frame(bgr, faces)
+    except Exception as exc:
+        print(f"  [WARN] style_harmonizer skipped ({str(exc)[:120]})")
+        return bgr
 
 
 _stylizer: AnimeganStylizer | None = None
@@ -502,7 +509,7 @@ def cartoonify_video_animegan(
 
     base        = os.path.splitext(output_video)[0]
     silent_path = base + "_silent.mp4"
-    audio_path  = base + "_audio.aac"
+    audio_path  = base + "_audio.wav"
 
     print("Extracting audio...")
     has_audio = extract_audio(input_video, audio_path)

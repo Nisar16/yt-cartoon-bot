@@ -8,15 +8,50 @@ os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "2")
 os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 os.environ.setdefault("CUDA_VISIBLE_DEVICES", "-1")
 
+_BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
+
+def _load_dotenv() -> None:
+    """Load KEY=value pairs from project .env (does not override existing env)."""
+    path = os.path.join(_BASE_DIR, ".env")
+    if not os.path.isfile(path):
+        return
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, _, value = line.partition("=")
+            key = key.strip()
+            value = value.strip().strip('"').strip("'")
+            if key:
+                os.environ.setdefault(key, value)
+
+
+_load_dotenv()
+
+# ==========================================
+# LLM / METADATA API KEYS
+# ==========================================
+# Used by workers/metadata_generator.py (title, description, hashtags, hook).
+# Chain: Groq -> OpenRouter -> Gemini -> OpenAI -> local fallback.
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
-
 OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY", "")
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "") or os.getenv("GOOGLE_API_KEY", "")
+OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
+
+GROQ_MODEL = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")
+OPENROUTER_MODEL = os.getenv(
+    "OPENROUTER_MODEL", "meta-llama/llama-3.3-70b-instruct"
+)
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.0-flash")
+OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
+
 # ==========================================
 # BASE PROJECT PATH
 # ==========================================
 
-BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+BASE_DIR = _BASE_DIR
 
 # ==========================================
 # STORAGE PATHS
@@ -25,11 +60,16 @@ BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 STORAGE_DIR = os.path.join(BASE_DIR, "storage")
 DOWNLOADS_DIR = os.path.join(STORAGE_DIR, "downloads")
 CLIPS_DIR = os.path.join(STORAGE_DIR, "clips")
+TEMP_CLIPS_DIR = os.path.join(STORAGE_DIR, "temp_clips")
 SHORTS_OUTPUT_DIR = os.path.join(STORAGE_DIR, "shorts_output")
 # Cached Whisper results (workers/transcriber.py) — re-running the bot on
 # a video that's already been transcribed reuses the saved transcript
 # instead of redoing one of the slowest steps in the pipeline from scratch.
 TRANSCRIPTS_DIR = os.path.join(STORAGE_DIR, "transcripts")
+UPLOADS_DIR = os.path.join(STORAGE_DIR, "uploads")
+UPLOAD_HISTORY_FILE = os.path.join(UPLOADS_DIR, "uploaded_history.json")
+LOGS_DIR = os.path.join(BASE_DIR, "logs")
+UPLOAD_LOG_FILE = os.path.join(LOGS_DIR, "uploads.log")
 
 # ==========================================
 # QUEUE PATH
@@ -112,7 +152,11 @@ FACE_CEL_VAL_BOOST = float(os.getenv("FACE_CEL_VAL_BOOST", "1.06"))
 PRO_CARTOON_INK_STRENGTH = float(os.getenv("PRO_CARTOON_INK_STRENGTH", "0.22"))
 
 # Upscale clips before cartoon — 1280 gives ML full detail from 720p source
-CLIP_UPSCALE_WIDTH = int(os.getenv("CLIP_UPSCALE_WIDTH", "1280"))
+CLIP_UPSCALE_WIDTH = int(os.getenv("CLIP_UPSCALE_WIDTH", "720"))
+# Cap frame width for ML passes (MediaPipe, AnimeGAN, face enhance). Final
+# short is still exported at SHORT_RESOLUTION — this only speeds cartoonify.
+# 720 ≈ 2× faster than 1280 on CPU face work; 640 matches test-clip speed.
+CARTOON_PROCESS_MAX_WIDTH = int(os.getenv("CARTOON_PROCESS_MAX_WIDTH", "720"))
 
 # Vertical short layout — fit = show entire frame with letterbox (no edge crop)
 SHORT_LAYOUT = os.getenv("SHORT_LAYOUT", "fit")
@@ -149,6 +193,10 @@ ANIMEGAN_FACE_INFER_SIZE = int(os.getenv("ANIMEGAN_FACE_INFER_SIZE", "512"))
 # time on GPU (two frames fused into one dispatch) with no extra VRAM cost
 # on this frame size.
 ANIMEGAN_BATCH_SIZE = int(os.getenv("ANIMEGAN_BATCH_SIZE", "2"))
+# Pre-stylize lighting: lift dark podcast shadows so paprika doesn't ink them black.
+# CLAHE on L channel + mild gamma (>1 brightens midtones). Set CLAHE=0 to disable.
+ANIMEGAN_SCENE_CLAHE = float(os.getenv("ANIMEGAN_SCENE_CLAHE", "2.0"))
+ANIMEGAN_SCENE_GAMMA = float(os.getenv("ANIMEGAN_SCENE_GAMMA", "1.15"))
 
 WHITEBOX_MAX_SIDE = int(os.getenv("WHITEBOX_MAX_SIDE", "896"))
 # Resolution cap used specifically by the pro backend's White-box scene pass.
@@ -203,6 +251,55 @@ MAX_TRACKED_FACES = int(os.getenv("MAX_TRACKED_FACES", "4"))
 # model; degrades gracefully to oval-only masks if it fails to load.
 FACE_SEGMENTATION_ENABLED = os.getenv("FACE_SEGMENTATION_ENABLED", "true").lower() in ("1", "true", "yes")
 
+# Blind face restore BEFORE face_paint / DCT-Net (off by default — can grey faces).
+FACE_RESTORE_ENABLED = os.getenv("FACE_RESTORE_ENABLED", "false").lower() in (
+    "1",
+    "true",
+    "yes",
+)
+# gfpgan | codeformer | opencv | realesrgan | auto
+# Prefer codeformer for side profiles when restore is enabled (less front-facing warp).
+FACE_RESTORE_METHOD = os.getenv("FACE_RESTORE_METHOD", "codeformer").strip().lower()
+FACE_RESTORE_STRENGTH = float(os.getenv("FACE_RESTORE_STRENGTH", "0.65"))
+FACE_RESTORE_SIZE = int(os.getenv("FACE_RESTORE_SIZE", "512"))
+# CLAHE+gamma on face crops (helps side-lit podcast faces). Safe; on by default.
+FACE_LIGHTING_FIX = os.getenv("FACE_LIGHTING_FIX", "true").lower() in (
+    "1",
+    "true",
+    "yes",
+)
+FACE_LIGHTING_CLAHE = float(os.getenv("FACE_LIGHTING_CLAHE", "2.0"))
+FACE_LIGHTING_GAMMA = float(os.getenv("FACE_LIGHTING_GAMMA", "1.2"))
+# Soft CLAHE+gamma inside face ovals before full-frame paprika (helps side-lit
+# cheeks without washing the whole studio wall).
+FACE_REGION_PRELIFT = os.getenv("FACE_REGION_PRELIFT", "true").lower() in (
+    "1",
+    "true",
+    "yes",
+)
+# Crop paste blend: laplacian (seamless) | freq | alpha
+FACE_BLEND_MODE = os.getenv("FACE_BLEND_MODE", "laplacian").strip().lower()
+
+# animegan2: full-frame paprika owns the face; crop paste is opt-in only.
+ANIMEGAN2_FACE_CROP_ENABLED = os.getenv("ANIMEGAN2_FACE_CROP_ENABLED", "false").lower() in (
+    "1",
+    "true",
+    "yes",
+)
+# When DCTNET_ENABLED, also try DCT-Net on the animegan2 face path before face_paint
+ANIMEGAN_FACE_TRY_DCTNET = os.getenv("ANIMEGAN_FACE_TRY_DCTNET", "true").lower() in (
+    "1",
+    "true",
+    "yes",
+)
+
+# Post face-enhance illustrated polish (workers/style_harmonizer.py) — off by default
+STYLE_HARMONIZER_ENABLED = os.getenv("STYLE_HARMONIZER_ENABLED", "false").lower() in (
+    "1",
+    "true",
+    "yes",
+)
+
 # Cap inference size to source resolution (avoid upscaling work inside ML)
 ADAPTIVE_ML_MAX_SIDE = os.getenv("ADAPTIVE_ML_MAX_SIDE", "true").lower() in ("1", "true", "yes")
 
@@ -238,7 +335,9 @@ WHITEBOX_SCENE_INTERVAL = int(os.getenv("WHITEBOX_SCENE_INTERVAL", "5"))
 # footage, and automatically falls back to per-frame rendering the moment
 # real camera motion or a cut is detected. Set to 1 to always render
 # every frame (slowest, maximum quality).
-ANIMEGAN_SCENE_INTERVAL = int(os.getenv("ANIMEGAN_SCENE_INTERVAL", "3"))
+# 5 @ 25fps ≈ 0.2s max frozen background on static podcast cameras — same
+# quality-neutral default as WHITEBOX_SCENE_INTERVAL.
+ANIMEGAN_SCENE_INTERVAL = int(os.getenv("ANIMEGAN_SCENE_INTERVAL", "5"))
 
 # White-box CAN run via ONNX Runtime's DirectML execution provider on the
 # GPU (see workers/whitebox_engine.py), but that means sharing the GPU
@@ -274,6 +373,12 @@ TEMP_CLIP_CRF = int(os.getenv("TEMP_CLIP_CRF", "10"))
 # Whisper — best_of>1 re-runs decode N times with no benefit for highlight detection
 WHISPER_MODEL = os.getenv("WHISPER_MODEL", "base")
 WHISPER_BEST_OF = int(os.getenv("WHISPER_BEST_OF", "1"))
+# Caption / metadata language policy:
+#   hi,ur (etc.) → English captions + English SEO
+#   everything else → keep the video's spoken language for subs + hook + metadata
+# Set CAPTION_FORCE_ENGLISH_LANGS= (empty) to never force English.
+CAPTION_FORCE_ENGLISH_LANGS = os.getenv("CAPTION_FORCE_ENGLISH_LANGS", "hi,ur")
+CAPTION_POLICY = os.getenv("CAPTION_POLICY", "native_except_hi_ur_v1")
 
 # FFmpeg encode settings
 FFMPEG_PRESET = os.getenv("FFMPEG_PRESET", "medium")
@@ -387,8 +492,129 @@ def get_resolution(video_height):
 
 
 # ==========================================================
+# VOICE TRANSFORM (Content-ID speech disguise)
+# ==========================================================
+# transform — sync-first fingerprint FX (same voice, tempo locked at 1.0)
+# redub     — Edge-TTS new voice (breaks lip-sync; avoid if sync is priority)
+# off       — keep original audio
+VOICE_MODE = os.getenv("VOICE_MODE", "transform").strip().lower()
+VOICE_TRANSFORM_ENABLED = VOICE_MODE not in ("off", "0", "false", "no", "")
+VOICE_TRANSFORM_PRESET = os.getenv("VOICE_TRANSFORM_PRESET", "sync").strip().lower()
+# Optional overrides (None = use preset). Examples: 2.5, -3, 1.04
+_v_pitch = os.getenv("VOICE_PITCH_SEMITONES", "").strip()
+VOICE_PITCH_SEMITONES = float(_v_pitch) if _v_pitch else None
+_v_tempo = os.getenv("VOICE_TEMPO", "").strip()
+VOICE_TEMPO = float(_v_tempo) if _v_tempo else None
+VOICE_CHARACTER = os.getenv("VOICE_CHARACTER", "").strip().lower() or None
+# Edge-TTS voice for VOICE_MODE=redub — list: edge-tts --list-voices
+VOICE_TTS_VOICE = os.getenv("VOICE_TTS_VOICE", "en-US-GuyNeural").strip()
+
+# auto = Demucs (+ RVC if installed) + sync DSP  |  dsp = FFmpeg only  |  rvc = force RVC path
+VOICE_ENGINE = os.getenv("VOICE_ENGINE", "auto").strip().lower()
+VOICE_USE_DEMUCS = os.getenv("VOICE_USE_DEMUCS", "true").strip().lower() in (
+    "1", "true", "yes", "on",
+)
+VOICE_USE_RVC = os.getenv("VOICE_USE_RVC", "true").strip().lower() in (
+    "1", "true", "yes", "on",
+)
+VOICE_DEMUCS_MODEL = os.getenv("VOICE_DEMUCS_MODEL", "htdemucs").strip()
+# 0.0 = drop BGM (safest vs music Content ID); 0.15–0.30 keeps light ambience
+VOICE_INSTRUMENTAL_GAIN = float(os.getenv("VOICE_INSTRUMENTAL_GAIN", "0.18"))
+VOICE_RVC_MODELS_DIR = os.getenv(
+    "VOICE_RVC_MODELS_DIR",
+    os.path.join(BASE_DIR, "models", "rvc"),
+)
+VOICE_RVC_MODEL = os.getenv("VOICE_RVC_MODEL", "vctk_p226/Mp226.pth").strip()
+VOICE_RVC_DEVICE = os.getenv("VOICE_RVC_DEVICE", "cpu").strip()
+VOICE_RVC_F0_UP_KEY = int(os.getenv("VOICE_RVC_F0_UP_KEY", "0"))
+VOICE_RVC_INDEX_RATE = float(os.getenv("VOICE_RVC_INDEX_RATE", "0.5"))
+
+# Adaptive routing (scene/gender/energy -> RVC model, DSP, gain, loudness)
+VOICE_ADAPTIVE = os.getenv("VOICE_ADAPTIVE", "true").strip().lower() in (
+    "1", "true", "yes", "on",
+)
+VOICE_USE_ENHANCE = os.getenv("VOICE_USE_ENHANCE", "true").strip().lower() in (
+    "1", "true", "yes", "on",
+)
+VOICE_RVC_MODEL_MALE = os.getenv("VOICE_RVC_MODEL_MALE", "vctk_p226/Mp226.pth").strip()
+VOICE_RVC_MODEL_FEMALE = os.getenv("VOICE_RVC_MODEL_FEMALE", "vctk_p231/Fp231.pth").strip()
+VOICE_PRESERVE_NONSPEECH = os.getenv("VOICE_PRESERVE_NONSPEECH", "true").strip().lower() in (
+    "1", "true", "yes", "on",
+)
+
+
+# ==========================================================
 # MAIN PIPELINE SETTINGS
 # ==========================================================
+
+
+# ==========================================
+# YOUTUBE UPLOAD (uploader.py / workers/uploader)
+# ==========================================
+YOUTUBE_ENABLED = os.getenv("YOUTUBE_ENABLED", "true").lower() in ("1", "true", "yes")
+AUTO_UPLOAD = os.getenv("AUTO_UPLOAD", "false").lower() in ("1", "true", "yes")
+AUTO_THUMBNAIL = os.getenv("AUTO_THUMBNAIL", "true").lower() in ("1", "true", "yes")
+AUTO_METADATA = os.getenv("AUTO_METADATA", "true").lower() in ("1", "true", "yes")
+AUTO_RETRY = os.getenv("AUTO_RETRY", "true").lower() in ("1", "true", "yes")
+UPLOAD_MAX_RETRIES = int(os.getenv("UPLOAD_MAX_RETRIES", "5"))
+
+YOUTUBE_CLIENT_SECRET = os.getenv(
+    "YOUTUBE_CLIENT_SECRET",
+    os.path.join(BASE_DIR, "client_secret.json"),
+)
+YOUTUBE_TOKEN_FILE = os.getenv(
+    "YOUTUBE_TOKEN_FILE",
+    os.path.join(BASE_DIR, "token.json"),
+)
+YOUTUBE_PICKLE_TOKEN = os.getenv(
+    "YOUTUBE_PICKLE_TOKEN",
+    os.path.join(BASE_DIR, "token.pickle"),
+)
+YOUTUBE_PRIVACY = os.getenv("YOUTUBE_PRIVACY", "private").lower()
+YOUTUBE_VISIBILITY = os.getenv(
+    "YOUTUBE_VISIBILITY", os.getenv("YOUTUBE_PRIVACY", "private")
+).lower()
+YOUTUBE_CATEGORY_ID = os.getenv("YOUTUBE_CATEGORY_ID", "23")
+YOUTUBE_DEFAULT_LANGUAGE = os.getenv("YOUTUBE_DEFAULT_LANGUAGE", "en")
+YOUTUBE_MADE_FOR_KIDS = os.getenv("YOUTUBE_MADE_FOR_KIDS", "false").lower() in (
+    "1",
+    "true",
+    "yes",
+)
+YOUTUBE_PLAYLIST = os.getenv("YOUTUBE_PLAYLIST", "").strip()
+YOUTUBE_PUBLISH_AT = os.getenv("YOUTUBE_PUBLISH_AT", "").strip()
+YOUTUBE_ASK_CHANNEL = os.getenv("YOUTUBE_ASK_CHANNEL", "true").lower() in (
+    "1",
+    "true",
+    "yes",
+)
+YOUTUBE_CHANNELS_FILE = os.path.join(UPLOADS_DIR, "youtube_channels.json")
+
+# ==========================================
+# INSTAGRAM REELS (instagram_uploader.py)
+# ==========================================
+INSTAGRAM_ENABLED = os.getenv("INSTAGRAM_ENABLED", "true").lower() in ("1", "true", "yes")
+AUTO_UPLOAD_INSTAGRAM = os.getenv("AUTO_UPLOAD_INSTAGRAM", "false").lower() in (
+    "1",
+    "true",
+    "yes",
+)
+INSTAGRAM_ASK_ACCOUNT = os.getenv("INSTAGRAM_ASK_ACCOUNT", "true").lower() in (
+    "1",
+    "true",
+    "yes",
+)
+INSTAGRAM_SHARE_TO_FEED = os.getenv("INSTAGRAM_SHARE_TO_FEED", "true").lower() in (
+    "1",
+    "true",
+    "yes",
+)
+INSTAGRAM_GRAPH_VERSION = os.getenv("INSTAGRAM_GRAPH_VERSION", "v21.0").strip()
+INSTAGRAM_ACCESS_TOKEN = os.getenv("INSTAGRAM_ACCESS_TOKEN", "").strip()
+INSTAGRAM_USER_ID = os.getenv("INSTAGRAM_USER_ID", "").strip()
+META_APP_ID = os.getenv("META_APP_ID", "").strip()
+META_APP_SECRET = os.getenv("META_APP_SECRET", "").strip()
+
 
 def generate_video_settings(video_path):
 

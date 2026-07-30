@@ -110,6 +110,16 @@ _PURE_TOON_PRIMARY_SLOT = -1
 _ANIMEGAN_ALIGN_RATIO = 1.2
 _MIN_EYE_DIST_PX = 18.0
 _MIN_EYE_DIST_FRAC = 0.022
+# Content-relative face scale (letterbox-aware). Used only to *tune* the
+# podcast Face.txt path — never to skip face_paint on talking-heads.
+_FACE_SCALE_MICRO = 0.08   # panel / distant: keep enhance, tighter mask
+_FACE_SCALE_WIDE = 0.42    # reserved; podcast faces must NOT skip paste by scale
+# Audience forensic: crop-paste on far / strong side faces reads as muddy
+# stickers. Prefer full-frame scene stylize below these gates.
+_FACE_ENHANCE_MIN_SCALE = 0.17
+_FACE_ENHANCE_MAX_YAW = 40.0
+_FACE_RESTORE_MAX_YAW = 28.0
+_FACE_GROUP_WIDE_SCALE = 0.28
 
 # ── Level-1 cache ─────────────────────────────────────────────────────────
 # Raw AnimeGAN output, keyed by face slot.  A cache hit skips the ~250 ms
@@ -306,7 +316,8 @@ def _announce_engine(name: str) -> None:
         label = {
             "dctnet": "DCT-Net (geometry-aware)",
             "animegan": "AnimeGAN face_paint (fallback)",
-            "animegan-scene": "face_paint + cel art finish",
+            "animegan-scene": "paprika face crop + freq blend",
+            "animegan-scene-skip": "full-frame paprika face (no crop paste)",
         }.get(name, name)
         print(f"  [face_enhance] using {label}")
 
@@ -536,7 +547,21 @@ def _prepare_paprika_face_feed(
     if skip_clahe:
         feed = src_crop.copy()
     else:
-        feed = _prepare_frame_for_animegan_scene(src_crop, clahe_clip=clahe_clip)
+        # Prefer face lighting fix (side-lit podcasts); fall back to scene CLAHE.
+        try:
+            from config.settings import FACE_LIGHTING_FIX
+            from workers.face_restore import fix_face_lighting
+
+            if FACE_LIGHTING_FIX:
+                feed = fix_face_lighting(src_crop)
+            else:
+                feed = _prepare_frame_for_animegan_scene(
+                    src_crop, clahe_clip=clahe_clip
+                )
+        except Exception:
+            feed = _prepare_frame_for_animegan_scene(
+                src_crop, clahe_clip=clahe_clip
+            )
     in_face = face_mask_crop > 127
     if not in_face.any():
         return feed
@@ -1114,24 +1139,35 @@ def _paste_aligned_portrait(
 
 
 def _filter_trackable_faces(
-    faces: list[dict[int, tuple[int, int]]], frame_w: int
+    faces: list[dict[int, tuple[int, int]]],
+    frame_w: int,
+    *,
+    content_w: int | None = None,
 ) -> list[dict[int, tuple[int, int]]]:
     """
     Drop side-profile micro-detections and split-screen false positives.
     AnimeGANv3 skips faces whose inter-eye distance is below a few pixels.
+    ``content_w`` (letterbox-aware) keeps panel faces alive on padded Shorts.
     """
     if not faces:
         return faces
-    min_eye = max(_MIN_EYE_DIST_PX, frame_w * _MIN_EYE_DIST_FRAC)
+    ref_w = int(content_w) if content_w and content_w > 0 else frame_w
+    min_eye = max(_MIN_EYE_DIST_PX, ref_w * _MIN_EYE_DIST_FRAC)
+    # 360p / Haar-fallback faces often lack a perfect 5-point set — still
+    # keep them if the bbox is large enough for the square face_paint path.
+    min_area = max(28.0 * 28.0, (ref_w * 0.06) ** 2)
     scored: list[tuple[float, dict[int, tuple[int, int]]]] = []
     for lm in faces:
+        area = _face_bbox_area(lm)
         f5p = _five_point_landmarks(lm)
         if f5p is None:
+            if area >= min_area:
+                scored.append((area, lm))
             continue
         eye_dist = _eye_distance_f5p(f5p)
-        if eye_dist < min_eye:
+        if eye_dist < min_eye and area < min_area:
             continue
-        scored.append((_face_bbox_area(lm), lm))
+        scored.append((area, lm))
     if not scored:
         return []
     scored.sort(key=lambda x: x[0], reverse=True)
@@ -1263,30 +1299,50 @@ def _adaptive_cel_outlines(
 ) -> np.ndarray:
     """Landmark-guided ink for jaw, lids, nose, and lips — no photo edge halos."""
     h, w = styled.shape[:2]
-    lw = max(1, int(min(h, w) * 0.0065))
+    lw = max(1, int(min(h, w) * 0.0048))
     out = styled
 
     jaw_ids = [378, 400, 377, 152, 148, 176, 149, 150, 136, 172, 58, 132, 93]
     jaw_pts = _local_points(jaw_ids, lm, ox, oy)
-    out = _ink_stroke_polylines(out, jaw_pts, closed=False, width=lw, strength=0.68)
+    out = _ink_stroke_polylines(out, jaw_pts, closed=False, width=lw, strength=0.48)
 
     for brow_ids in (_LEFT_BROW, _RIGHT_BROW):
         pts = _local_points(brow_ids, lm, ox, oy)
-        out = _ink_stroke_polylines(out, pts, closed=False, width=max(1, lw - 1), strength=0.58)
+        out = _ink_stroke_polylines(out, pts, closed=False, width=max(1, lw - 1), strength=0.42)
 
     for eye_ids in (_LEFT_EYE, _RIGHT_EYE):
         pts = _local_points(eye_ids, lm, ox, oy)
-        out = _ink_stroke_polylines(out, pts, closed=True, width=max(1, lw - 1), strength=0.62)
+        out = _ink_stroke_polylines(out, pts, closed=True, width=max(1, lw - 1), strength=0.45)
 
     nose_ids = [168, 6, 197, 195, 5, 4, 1, 2]
     nose_pts = _local_points(nose_ids, lm, ox, oy)
-    out = _ink_stroke_polylines(out, nose_pts, closed=False, width=max(1, lw - 1), strength=0.55)
+    out = _ink_stroke_polylines(out, nose_pts, closed=False, width=max(1, lw - 1), strength=0.38)
 
     for lip_ids in (_UPPER_LIP, _LOWER_LIP):
         pts = _local_points(lip_ids, lm, ox, oy)
-        out = _ink_stroke_polylines(out, pts, closed=True, width=max(1, lw - 1), strength=0.62)
+        out = _ink_stroke_polylines(out, pts, closed=True, width=max(1, lw - 1), strength=0.42)
 
     return out
+
+
+
+def _soften_face_highlight_blowouts(
+    styled: np.ndarray, face_mask_crop: np.ndarray
+) -> np.ndarray:
+    """Pull chalk-white cheek/forehead blobs back toward natural face highlights."""
+    sel = face_mask_crop > 127
+    if int(sel.sum()) < 40:
+        return styled
+    lab = cv2.cvtColor(styled, cv2.COLOR_BGR2LAB).astype(np.float32)
+    L = lab[:, :, 0]
+    p88 = float(np.percentile(L[sel], 88))
+    cap = float(np.clip(max(p88, 155.0), 155.0, 188.0))
+    hot = sel & (L > cap)
+    if hot.any():
+        L[hot] = L[hot] * 0.45 + cap * 0.55
+    lab[:, :, 0] = np.clip(L, 0, 255)
+    return cv2.cvtColor(lab.astype(np.uint8), cv2.COLOR_LAB2BGR)
+
 
 
 def _cel_art_animegan2_face_crop(
@@ -1297,27 +1353,18 @@ def _cel_art_animegan2_face_crop(
     oy: int,
 ) -> np.ndarray:
     """
-    Hand-drawn cel animation finish — flat skin bands, clean ink, simplified
-    hair/neck.  No shadow lift, brightness correction, or neck color matching.
+    Light cleanup on face_paint — keep network texture/linework.
+
+    Heavy cel bands + landmark ink were turning podcast faces muddy
+    (charcoal cheeks, chalk patches, dirty outlines). Eyes/brows/lips only.
     """
-    h, w = styled.shape[:2]
-    skin_f = _skin_mask_excluding_features(h, w, lm, ox, oy)
-
-    out = _toonify_skin_cel_only(styled, lm, ox, oy)
-    out = _cel_flatten_neck_band(out, lm, ox, oy, skin_f)
-    out = _cel_simplify_hair(out, lm, ox, oy)
-
-    out = _decharcoal_eye_sockets(out, lm, ox, oy)
+    out = _decharcoal_eye_sockets(styled, lm, ox, oy)
     out = _darken_eyebrows(out, lm, ox, oy)
-    out = _enhance_eyes(out, lm, ox, oy, pure_toon=True)
+    out = _enhance_eyes(out, lm, ox, oy, pure_toon=False)
     out = _flatten_lips(out, source_crop, lm, ox, oy)
     out = _refine_mouth(out, source_crop, lm, ox, oy)
-    out = _define_cartoon_iris(out, lm, ox, oy, pure_toon=True)
-    out = _add_eye_sparkle(out, lm, ox, oy)
-    out = _adaptive_cel_outlines(out, lm, ox, oy)
-
-    sharp = cv2.addWeighted(out, 1.12, cv2.GaussianBlur(out, (0, 0), 1.0), -0.12, 0)
-    return np.clip(sharp, 0, 255).astype(np.uint8)
+    out = _define_cartoon_iris(out, lm, ox, oy, pure_toon=False)
+    return out
 
 
 def _stylize_face_animegan_face_paint_square(
@@ -1335,9 +1382,12 @@ def _stylize_face_animegan_face_paint_square(
 ) -> np.ndarray:
     """face_paint on a lighting-flattened square crop — stable on yawed podcast heads."""
     h, w = canvas.shape[:2]
+    face_scale = _face_scale_in_frame(lm, source)
     yaw = yaw_deg if yaw_deg is not None else _face_yaw_deg(lm)
     motion = motion_px if motion_px is not None else _head_motion_speed(face_slot, lm)
-    pad = _yaw_adaptive_crop_pad(crop_pad, yaw, motion)
+    # Micro faces need a touch more context; extreme lean-ins do not.
+    pad_base = crop_pad + (0.06 if face_scale < _FACE_SCALE_MICRO else 0.0)
+    pad = _yaw_adaptive_crop_pad(pad_base, yaw, motion)
     x1, y1, x2, y2 = _face_square_crop(lm, h, w, pad=pad)
     canvas_crop = canvas[y1:y2, x1:x2]
     src_crop = source[y1:y2, x1:x2]
@@ -1352,18 +1402,68 @@ def _stylize_face_animegan_face_paint_square(
     if model is None:
         return canvas
 
-    if not source_is_scene_prep:
+    # Clarity upgrade: lighting + optional restore *before* stylize so
+    # face_paint gets crisp eyes/teeth instead of a soft downscaled source.
+    # Skip restore on angled heads — CodeFormer/GFPGAN assume near-frontal
+    # and warp eyes/nose on side profiles into blotchy mud.
+    lighting_done = False
+    if abs(yaw) <= _FACE_RESTORE_MAX_YAW:
+        try:
+            from workers.face_restore import restore_face_crop
+            from config.settings import FACE_LIGHTING_FIX
+
+            restored = restore_face_crop(src_crop)
+            if restored is not None and restored.size:
+                if restored.shape[:2] != src_crop.shape[:2]:
+                    restored = cv2.resize(
+                        restored,
+                        (src_crop.shape[1], src_crop.shape[0]),
+                        interpolation=cv2.INTER_AREA,
+                    )
+                src_crop = restored
+            lighting_done = bool(FACE_LIGHTING_FIX)
+        except Exception as exc:
+            print(f"  [WARN] face_restore skipped ({str(exc)[:100]})")
+    else:
+        try:
+            from config.settings import FACE_LIGHTING_FIX
+            from workers.face_restore import fix_face_lighting
+
+            if FACE_LIGHTING_FIX:
+                src_crop = fix_face_lighting(src_crop)
+                lighting_done = True
+        except Exception:
+            pass
+
+    # Avoid double CLAHE/gamma when restore_face_crop already ran lighting fix.
+    if not source_is_scene_prep and not lighting_done:
         from workers.animegan_engine import _prepare_frame_for_animegan_scene
 
-        src_crop = _prepare_frame_for_animegan_scene(source)[y1:y2, x1:x2]
+        src_crop = _prepare_frame_for_animegan_scene(src_crop)
 
-    flat = _flatten_feed_for_face_paint(src_crop, face_mask_crop, aggressive=True)
+    # Mild flatten: aggressive crush was producing charcoal cheek blotches.
+    flat = _flatten_feed_for_face_paint(src_crop, face_mask_crop, aggressive=False)
     out_size = (x2 - x1, y2 - y1)
-    styled = stylize_patch(flat, model, device, ANIMEGAN_FACE_INFER_SIZE)
+    pose_sig = _lm_sig(lm)
+    # L1 GPU cache: talking-head crops are near-static — skip face_paint forward
+    # on hits. Cel-art + paste still run every frame so landmarks stay locked.
+    styled = _get_cached_face_crop(
+        face_slot,
+        flat,
+        stylize_patch,
+        model,
+        device,
+        ANIMEGAN_FACE_INFER_SIZE,
+        motion_sig=None,
+    )
     if styled.shape[:2] != (out_size[1], out_size[0]):
         styled = cv2.resize(styled, out_size, interpolation=cv2.INTER_LANCZOS4)
 
-    pose_sig = _lm_sig(lm)
+    # Skip paste on broken grey / chalk crops — scene AnimeGAN face is safer.
+    if _face_crop_is_heatmap_failure(styled, face_mask_crop):
+        _face_crop_cache.pop(face_slot, None)
+        return canvas
+
     if _face_paint_pose_sig.get(face_slot) == pose_sig and motion < 5.0:
         styled = _temporal_blend_face_texture(face_slot, styled)
     else:
@@ -1371,10 +1471,36 @@ def _stylize_face_animegan_face_paint_square(
     _face_paint_pose_sig[face_slot] = pose_sig
 
     styled = _cel_art_animegan2_face_crop(styled, src_crop, lm, x1, y1)
+    # Kill chalk cheek/forehead blowouts, then match neck-ring tone to the scene.
+    styled = _soften_face_highlight_blowouts(styled, face_mask_crop)
+    styled = _harmonize_face_to_canvas_ring(
+        styled, canvas_crop, face_mask_crop, amount=0.72, lit_only=False
+    )
 
-    paste_mask = _motion_aware_paste_mask(face_hard, yaw_deg=yaw, motion_px=motion)
-    return _composite_harmonized_face(
-        canvas, styled, y1, y2, x1, x2, paste_mask, sigma=feather_sigma, motion_px=motion
+    # Never alpha-replace the oval: that is exactly the grey circular sticker.
+    # Pale / style-mismatched / chalk crops → keep the scene paprika face.
+    if _face_crop_too_pale(styled, canvas_crop, face_mask_crop, delta_l=18.0):
+        _face_crop_cache.pop(face_slot, None)
+        return canvas
+    if _face_crop_style_mismatch(styled, canvas_crop, face_mask_crop):
+        _face_crop_cache.pop(face_slot, None)
+        return canvas
+    if _face_crop_is_heatmap_failure(styled, face_mask_crop):
+        _face_crop_cache.pop(face_slot, None)
+        return canvas
+
+    # Multi-band / freq / alpha — see FACE_BLEND_MODE (default laplacian).
+    return _blend_face_onto_canvas(
+        canvas,
+        styled,
+        y1,
+        y2,
+        x1,
+        x2,
+        face_hard,
+        sigma=max(2.5, float(feather_sigma) * 0.55),
+        hf_sigma=2.0,
+        hf_gain=0.75,
     )
 
 
@@ -1399,15 +1525,25 @@ def _stylize_face_animegan_face_paint_aligned(
     from workers.dctnet_align import warp_and_crop_face
 
     feed_src = source
-    if not source_is_scene_prep:
-        from workers.animegan_engine import _prepare_frame_for_animegan_scene
-
-        feed_src = _prepare_frame_for_animegan_scene(source)
-
     align_size = ANIMEGAN_FACE_INFER_SIZE
     aligned, tfm_inv = warp_and_crop_face(
         feed_src, f5p, ratio=_ANIMEGAN_ALIGN_RATIO, crop_size=(align_size, align_size)
     )
+    if not source_is_scene_prep:
+        try:
+            from config.settings import FACE_LIGHTING_FIX
+            from workers.face_restore import fix_face_lighting
+
+            if FACE_LIGHTING_FIX:
+                aligned = fix_face_lighting(aligned)
+            else:
+                from workers.animegan_engine import _prepare_frame_for_animegan_scene
+
+                aligned = _prepare_frame_for_animegan_scene(aligned)
+        except Exception:
+            from workers.animegan_engine import _prepare_frame_for_animegan_scene
+
+            aligned = _prepare_frame_for_animegan_scene(aligned)
     alpha = _aligned_portrait_soft_mask(align_size)
     flat = _flatten_feed_for_face_paint(
         aligned, (alpha * 255.0).astype(np.uint8), aggressive=False
@@ -1440,7 +1576,7 @@ def _stylize_face_paprika_scene_unified(
     """
     Minimal animegan2 face path — two stages only:
       1. Ring harmonize paprika face crop to canvas neck/hair tone
-      2. Frequency composite (canvas LF + crop HF delta inside oval)
+      2. Blend composite (laplacian / freq / alpha via FACE_BLEND_MODE)
     """
     h, w = canvas.shape[:2]
     x1, y1, x2, y2 = _face_square_crop(lm, h, w, pad=crop_pad)
@@ -1478,8 +1614,12 @@ def _stylize_face_paprika_scene_unified(
             raw = cv2.resize(raw, (out_size[0], out_size[1]), interpolation=cv2.INTER_LANCZOS4)
 
     raw = _harmonize_face_to_canvas_ring(raw, canvas_crop, face_mask_crop, amount=0.82)
+    if _face_crop_is_heatmap_failure(raw, face_mask_crop):
+        return canvas
+    if _face_crop_style_mismatch(raw, canvas_crop, face_mask_crop):
+        return canvas
 
-    return _composite_harmonized_face(
+    return _blend_face_onto_canvas(
         canvas,
         raw,
         y1,
@@ -1487,7 +1627,9 @@ def _stylize_face_paprika_scene_unified(
         x1,
         x2,
         face_hard,
-        sigma=feather_sigma,
+        sigma=max(2.5, float(feather_sigma) * 0.55),
+        hf_sigma=2.0,
+        hf_gain=0.55,
     )
 
 
@@ -1515,18 +1657,35 @@ def _stylize_face_animegan_aligned(
     if _eye_distance_f5p(f5p) < max(_MIN_EYE_DIST_PX, w * _MIN_EYE_DIST_FRAC):
         return None
 
-    _, face_hard = _face_oval_mask(h, w, lm, expand=1.08)
+    # Tight oval for animegan2 — larger expand + seg refine made circular helmets.
+    oval_expand = 1.02 if animegan2 else 1.08
+    _, face_hard = _face_oval_mask(h, w, lm, expand=oval_expand)
     if face_hard.max() == 0:
         return None
     yaw = _face_yaw_deg(lm)
     motion = _head_motion_speed(face_slot, lm)
-    refined_mask = _segmentation_refined_mask(face_hard)
-    if refined_mask is not None and abs(yaw) < 32 and motion < 10.0:
-        face_hard = refined_mask
+    if not animegan2:
+        refined_mask = _segmentation_refined_mask(face_hard)
+        if refined_mask is not None and abs(yaw) < 32 and motion < 10.0:
+            face_hard = refined_mask
+
+    # animegan2 scene is paprika — face must use the SAME weights. face_paint_512
+    # is a different style and was the root of grey circular "stickers".
+    if animegan2:
+        return _stylize_face_paprika_scene_unified(
+            canvas,
+            source,
+            lm,
+            face_hard,
+            face_slot=face_slot,
+            feather_sigma=min(float(feather_sigma), 4.5),
+            crop_pad=0.36,
+            source_is_scene_prep=source_is_scene_prep,
+        )
 
     harsh = _face_has_harsh_lighting(source, face_hard)
     charcoal = _canvas_face_is_charcoal(canvas, face_hard)
-    if animegan2 or harsh or charcoal:
+    if harsh or charcoal:
         return _stylize_face_animegan_face_paint_square(
             canvas,
             source,
@@ -1534,7 +1693,7 @@ def _stylize_face_animegan_aligned(
             face_hard,
             face_slot=face_slot,
             feather_sigma=feather_sigma,
-            crop_pad=0.42 if animegan2 else 0.38,
+            crop_pad=0.38,
             source_is_scene_prep=source_is_scene_prep,
             yaw_deg=yaw,
             motion_px=motion,
@@ -2560,6 +2719,147 @@ def _freq_blend_face_onto_canvas(
     return out
 
 
+def _laplacian_blend_face_onto_canvas(
+    canvas: np.ndarray,
+    raw: np.ndarray,
+    y1: int,
+    y2: int,
+    x1: int,
+    x2: int,
+    face_hard: np.ndarray,
+    sigma: float = 4.0,
+    *,
+    levels: int = 4,
+) -> np.ndarray:
+    """
+    Multi-band (Laplacian pyramid) blend — sharp face detail into soft scene tone.
+
+    Better than a single Gaussian feather for jaw/side-profile seams: low
+    frequencies (skin tone / neck) come from the scene; high frequencies
+    (eyes, mouth edges) come from the face crop.
+    """
+    canvas_crop = canvas[y1:y2, x1:x2]
+    face = raw
+    if face.shape[:2] != canvas_crop.shape[:2]:
+        face = cv2.resize(
+            face,
+            (canvas_crop.shape[1], canvas_crop.shape[0]),
+            interpolation=cv2.INTER_LANCZOS4,
+        )
+    hard_crop = face_hard[y1:y2, x1:x2]
+    if hard_crop.shape[:2] != canvas_crop.shape[:2]:
+        hard_crop = cv2.resize(
+            hard_crop,
+            (canvas_crop.shape[1], canvas_crop.shape[0]),
+            interpolation=cv2.INTER_NEAREST,
+        )
+    mask = cv2.GaussianBlur(
+        cv2.erode(hard_crop, np.ones((3, 3), np.uint8), iterations=1).astype(np.float32)
+        / 255.0,
+        (0, 0),
+        max(1.5, float(sigma)),
+    )
+
+    # Pad to even sizes for pyramid
+    h, w = canvas_crop.shape[:2]
+    ph = h + (h % 2)
+    pw = w + (w % 2)
+    if ph != h or pw != w:
+        canvas_p = cv2.copyMakeBorder(canvas_crop, 0, ph - h, 0, pw - w, cv2.BORDER_REFLECT)
+        face_p = cv2.copyMakeBorder(face, 0, ph - h, 0, pw - w, cv2.BORDER_REFLECT)
+        mask_p = cv2.copyMakeBorder(mask, 0, ph - h, 0, pw - w, cv2.BORDER_REFLECT)
+    else:
+        canvas_p, face_p, mask_p = canvas_crop, face, mask
+
+    def _gauss_pyr(img: np.ndarray, n: int) -> list[np.ndarray]:
+        g = [img.astype(np.float32)]
+        for _ in range(n - 1):
+            g.append(cv2.pyrDown(g[-1]))
+        return g
+
+    def _lap_pyr(gauss: list[np.ndarray]) -> list[np.ndarray]:
+        laps: list[np.ndarray] = []
+        for i in range(len(gauss) - 1):
+            size = (gauss[i].shape[1], gauss[i].shape[0])
+            up = cv2.pyrUp(gauss[i + 1], dstsize=size)
+            laps.append(gauss[i] - up)
+        laps.append(gauss[-1])
+        return laps
+
+    n = max(2, min(int(levels), 5))
+    # Shrink n if crop is tiny
+    min_side = min(canvas_p.shape[:2])
+    while n > 2 and (min_side >> (n - 1)) < 8:
+        n -= 1
+
+    gp_a = _gauss_pyr(face_p, n)
+    gp_b = _gauss_pyr(canvas_p, n)
+    gp_m = _gauss_pyr(mask_p, n)
+    lp_a = _lap_pyr(gp_a)
+    lp_b = _lap_pyr(gp_b)
+
+    lp_blend: list[np.ndarray] = []
+    for la, lb, gm in zip(lp_a, lp_b, gp_m):
+        if gm.ndim == 2:
+            gm3 = gm[..., None]
+        else:
+            gm3 = gm
+        if la.ndim == 3 and gm3.shape[2] == 1:
+            gm3 = np.repeat(gm3, la.shape[2], axis=2)
+        lp_blend.append(la * gm3 + lb * (1.0 - gm3))
+
+    out_f = lp_blend[-1]
+    for i in range(len(lp_blend) - 2, -1, -1):
+        size = (lp_blend[i].shape[1], lp_blend[i].shape[0])
+        out_f = cv2.pyrUp(out_f, dstsize=size) + lp_blend[i]
+    blended = np.clip(out_f[:h, :w], 0, 255).astype(np.uint8)
+
+    result = canvas.copy()
+    result[y1:y2, x1:x2] = blended
+    return result
+
+
+def _blend_face_onto_canvas(
+    canvas: np.ndarray,
+    raw: np.ndarray,
+    y1: int,
+    y2: int,
+    x1: int,
+    x2: int,
+    face_hard: np.ndarray,
+    sigma: float = 4.0,
+    *,
+    hf_sigma: float | None = None,
+    hf_gain: float = 1.0,
+) -> np.ndarray:
+    """Dispatch paste mode from FACE_BLEND_MODE (laplacian | freq | alpha)."""
+    try:
+        from config.settings import FACE_BLEND_MODE
+
+        mode = (FACE_BLEND_MODE or "laplacian").strip().lower()
+    except Exception:
+        mode = "laplacian"
+    if mode in ("freq", "frequency"):
+        return _freq_blend_face_onto_canvas(
+            canvas, raw, y1, y2, x1, x2, face_hard,
+            sigma=sigma, hf_sigma=hf_sigma, hf_gain=hf_gain,
+        )
+    if mode in ("alpha", "tone", "soft"):
+        return _tone_matched_alpha_blend(
+            canvas, raw, y1, y2, x1, x2, face_hard, sigma=sigma,
+        )
+    # Default: Laplacian multi-band
+    try:
+        return _laplacian_blend_face_onto_canvas(
+            canvas, raw, y1, y2, x1, x2, face_hard, sigma=sigma,
+        )
+    except Exception:
+        return _freq_blend_face_onto_canvas(
+            canvas, raw, y1, y2, x1, x2, face_hard,
+            sigma=sigma, hf_sigma=hf_sigma, hf_gain=hf_gain,
+        )
+
+
 def _apply_cartoon_feature_pass(
     styled: np.ndarray,
     source_crop: np.ndarray,
@@ -2940,23 +3240,26 @@ def _stylize_face_animegan(
         return aligned_out
 
     # ── Fallback: square crop (landmarks missing or face too small to align) ─
-    face_soft, face_hard = _face_oval_mask(h, w, lm, expand=mask_expand)
+    sparse = len(lm) < 120
+    expand = 1.04 if sparse else mask_expand
+    face_soft, face_hard = _face_oval_mask(h, w, lm, expand=expand)
     if face_hard.max() == 0:
         return canvas
-    if not pure_toon:
+    if not pure_toon and not sparse:
         refined = _segmentation_refined_mask(face_hard)
         if refined is not None:
             face_hard = refined
 
     if animegan2:
-        return _stylize_face_animegan_face_paint_square(
+        # Same paprika model as the full-frame scene (never face_paint here).
+        return _stylize_face_paprika_scene_unified(
             canvas,
             source,
             lm,
             face_hard,
             face_slot=face_slot,
-            feather_sigma=feather_sigma,
-            crop_pad=crop_pad,
+            feather_sigma=3.5 if sparse else min(float(feather_sigma), 4.5),
+            crop_pad=0.32 if sparse else min(float(crop_pad), 0.36),
             source_is_scene_prep=source_is_scene_prep,
         )
 
@@ -3052,17 +3355,270 @@ def _face_bbox_area(lm: dict[int, tuple[int, int]]) -> float:
     return float(max(xs) - min(xs)) * float(max(ys) - min(ys))
 
 
-def build_face_protect_mask(
-    faces: list[dict[int, tuple[int, int]]], h: int, w: int, *, expand: float = 1.14
-) -> np.ndarray:
-    """Soft head mask so scene polish skips the cel-painted face."""
-    combined = np.zeros((h, w), dtype=np.float32)
+def _face_bbox_side(lm: dict[int, tuple[int, int]]) -> float:
+    xs = [p[0] for p in lm.values()]
+    ys = [p[1] for p in lm.values()]
+    if not xs:
+        return 0.0
+    return float(max(max(xs) - min(xs), max(ys) - min(ys)))
+
+
+def _content_bbox(frame: np.ndarray) -> tuple[int, int, int, int]:
+    """Visible picture rect, ignoring letterbox bars (and title/caption bands)."""
+    h, w = frame.shape[:2]
+    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY) if frame.ndim == 3 else frame
+    row_energy = gray.astype(np.float32).mean(axis=1)
+    col_energy = gray.astype(np.float32).mean(axis=0)
+    if h >= int(w * 1.25):
+        target_h = int(np.clip(round(w * 9.0 / 16.0), int(h * 0.28), int(h * 0.72)))
+        kernel = np.ones(target_h, dtype=np.float32) / float(target_h)
+        smooth = np.convolve(row_energy, kernel, mode="valid")
+        if smooth.size > 0:
+            y1 = int(np.argmax(smooth))
+            y2 = min(h, y1 + target_h)
+            band = gray[y1:y2]
+            cols = np.flatnonzero(band.max(axis=0) > 14)
+            if cols.size >= 8:
+                x1, x2 = int(cols[0]), int(cols[-1]) + 1
+            else:
+                x1, x2 = 0, w
+            if (y2 - y1) >= h * 0.22 and (x2 - x1) >= w * 0.40:
+                return x1, y1, x2, y2
+    rows = np.flatnonzero(row_energy > 14)
+    cols = np.flatnonzero(col_energy > 14)
+    if rows.size < 8 or cols.size < 8:
+        return 0, 0, w, h
+    y1, y2 = int(rows[0]), int(rows[-1]) + 1
+    x1, x2 = int(cols[0]), int(cols[-1]) + 1
+    if (y2 - y1) < h * 0.25 or (x2 - x1) < w * 0.25:
+        return 0, 0, w, h
+    return x1, y1, x2, y2
+
+
+def _face_scale_in_frame(
+    lm: dict[int, tuple[int, int]], frame: np.ndarray
+) -> float:
+    """Relative face size inside the visible picture (stable across aspect ratios)."""
+    x1, y1, x2, y2 = _content_bbox(frame)
+    cw, ch = max(1, x2 - x1), max(1, y2 - y1)
+    cmin = float(min(cw, ch))
+    side_scale = _face_bbox_side(lm) / cmin if cmin > 1 else 0.0
+    f5p = _five_point_landmarks(lm)
+    eye_scale = 0.0
+    if f5p is not None:
+        eye_scale = _eye_distance_f5p(f5p) / max(cmin * 0.22, 1.0)
+    area_scale = (_face_bbox_area(lm) / float(max(cw * ch, 1))) ** 0.5
+    return float(max(side_scale, eye_scale * 0.85, area_scale))
+
+
+def _suppress_nested_faces(
+    faces: list[dict[int, tuple[int, int]]],
+    frame: np.ndarray,
+) -> list[dict[int, tuple[int, int]]]:
+    """Drop false second faces that sit on eyes/mouth/mic of a larger primary."""
+    if len(faces) <= 1:
+        return faces
+    h, w = frame.shape[:2]
+    faces = sorted(faces, key=_face_bbox_area, reverse=True)
+    primary = faces[0]
+    primary_scale = _face_scale_in_frame(primary, frame)
+    _, primary_hard = _face_oval_mask(h, w, primary, expand=1.12)
+    primary_area = float(max((primary_hard > 0).sum(), 1))
+    kept = [primary]
+    for lm in faces[1:]:
+        area = _face_bbox_area(lm)
+        if area < _face_bbox_area(primary) * 0.28:
+            continue
+        _, hard = _face_oval_mask(h, w, lm, expand=1.05)
+        overlap = float(((primary_hard > 0) & (hard > 0)).sum())
+        if overlap > 0.12 * primary_area or overlap > 0.35 * float(max((hard > 0).sum(), 1)):
+            continue
+        # Lean-in: only keep a clearly separate second person.
+        if primary_scale >= _FACE_SCALE_WIDE and area < _face_bbox_area(primary) * 0.55:
+            continue
+        kept.append(lm)
+    return kept
+
+
+
+def _face_crop_too_pale(
+    styled: np.ndarray, canvas_crop: np.ndarray, face_mask_crop: np.ndarray, *, delta_l: float = 18.0
+) -> bool:
+    """True when face_paint/cel crop is much brighter than the scene face (white sticker)."""
+    sel = face_mask_crop > 127
+    if int(sel.sum()) < 40:
+        return False
+    s_l = cv2.cvtColor(styled, cv2.COLOR_BGR2LAB)[:, :, 0].astype(np.float32)[sel].mean()
+    c_l = cv2.cvtColor(canvas_crop, cv2.COLOR_BGR2LAB)[:, :, 0].astype(np.float32)[sel].mean()
+    return float(s_l) > float(c_l) + float(delta_l)
+
+
+def _face_crop_is_heatmap_failure(
+    styled: np.ndarray,
+    face_mask_crop: np.ndarray,
+) -> bool:
+    """True for grey / chalk / featureless face_paint failures — do not paste."""
+    sel = face_mask_crop > 127
+    if int(sel.sum()) < 40:
+        return True
+    hsv = cv2.cvtColor(styled, cv2.COLOR_BGR2HSV)
+    sat = float(hsv[:, :, 1][sel].mean())
+    lab_l = cv2.cvtColor(styled, cv2.COLOR_BGR2LAB)[:, :, 0].astype(np.float32)[sel]
+    l_std = float(lab_l.std())
+    l_mean = float(lab_l.mean())
+    # Classic washed grey blob
+    if sat < 28.0 and l_std < 22.0:
+        return True
+    # Pale chalk helmet (high L, almost no chroma) — seen with GFPGAN→face_paint
+    if sat < 40.0 and l_mean > 135.0 and l_std < 32.0:
+        return True
+    # Nearly flat grey plate
+    if sat < 24.0 and l_std < 28.0:
+        return True
+    # Large dead-grey plateau inside the oval (circular sticker fill)
+    low_sat = (hsv[:, :, 1][sel] < 28).mean() if sel.any() else 0.0
+    if float(low_sat) > 0.55 and sat < 45.0:
+        return True
+    return False
+
+
+def _face_crop_style_mismatch(
+    styled: np.ndarray,
+    canvas_crop: np.ndarray,
+    face_mask_crop: np.ndarray,
+) -> bool:
+    """Reject pastes that would read as a grey sticker on a warm cartoon scene."""
+    sel = face_mask_crop > 127
+    if int(sel.sum()) < 40:
+        return True
+    s_hsv = cv2.cvtColor(styled, cv2.COLOR_BGR2HSV).astype(np.float32)
+    c_hsv = cv2.cvtColor(canvas_crop, cv2.COLOR_BGR2HSV).astype(np.float32)
+    s_sat = float(s_hsv[:, :, 1][sel].mean())
+    c_sat = float(c_hsv[:, :, 1][sel].mean())
+    s_l = cv2.cvtColor(styled, cv2.COLOR_BGR2LAB)[:, :, 0].astype(np.float32)[sel].mean()
+    c_l = cv2.cvtColor(canvas_crop, cv2.COLOR_BGR2LAB)[:, :, 0].astype(np.float32)[sel].mean()
+    # Face far greyer than scene skin/hair
+    if c_sat > 28.0 and s_sat < c_sat * 0.55:
+        return True
+    if c_sat > 40.0 and s_sat < 38.0:
+        return True
+    # Face much brighter chalk than scene
+    if s_l > c_l + 28.0 and s_sat < 48.0:
+        return True
+    # Cool grey vs warm body (a*/b* drift)
+    s_lab = cv2.cvtColor(styled, cv2.COLOR_BGR2LAB).astype(np.float32)
+    c_lab = cv2.cvtColor(canvas_crop, cv2.COLOR_BGR2LAB).astype(np.float32)
+    s_ab = float(np.hypot(s_lab[:, :, 1][sel].mean() - 128.0, s_lab[:, :, 2][sel].mean() - 128.0))
+    c_ab = float(np.hypot(c_lab[:, :, 1][sel].mean() - 128.0, c_lab[:, :, 2][sel].mean() - 128.0))
+    if c_ab > 18.0 and s_ab < c_ab * 0.45:
+        return True
+    return False
+
+
+def _select_enhanceable_faces(
+    faces: list[dict[int, tuple[int, int]]],
+    frame: np.ndarray,
+    *,
+    max_faces: int = 2,
+) -> list[dict[int, tuple[int, int]]]:
+    """
+    Keep only reliable, large, on-stage faces.
+
+    Drops audience micro-faces, shelf false-positives, and sparse Haar
+    junk when a real MediaPipe face exists. Works across talking-head,
+    stage comedy, interviews, and group shots without content-specific hacks.
+    """
+    if not faces:
+        return []
+    h, w = frame.shape[:2]
+    cx1, cy1, cx2, cy2 = _content_bbox(frame)
+    cw, ch = max(1, cx2 - cx1), max(1, cy2 - cy1)
+    cmin = float(min(cw, ch))
+
+    scored: list[tuple[float, float, int, dict[int, tuple[int, int]]]] = []
     for lm in faces:
-        _, hard = _face_oval_mask(h, w, lm, expand=expand)
-        if hard.max() > 0:
-            wide = cv2.GaussianBlur(hard.astype(np.float32), (0, 0), 14.0) / 255.0
-            combined = np.maximum(combined, wide)
-    return np.clip(combined, 0.0, 1.0)
+        area = _face_bbox_area(lm)
+        side = _face_bbox_side(lm)
+        if side < max(48.0, cmin * 0.14):
+            continue
+        scale = side / cmin
+        # Far / audience / multi-seat desk faces: scene paprika is safer than
+        # a muddy crop paste (forensic on video_1_short_1 ~40s group shot).
+        if scale < _FACE_ENHANCE_MIN_SCALE:
+            continue
+        xs = [p[0] for p in lm.values()]
+        ys = [p[1] for p in lm.values()]
+        fx1, fy1 = max(0, min(xs)), max(0, min(ys))
+        fx2, fy2 = min(w, max(xs) + 1), min(h, max(ys) + 1)
+        if fx2 - fx1 < 12 or fy2 - fy1 < 12:
+            continue
+        # Reject tiny faces glued to the bottom edge (typical audience heads)
+        cy = 0.5 * (fy1 + fy2)
+        rel_y = (cy - cy1) / float(ch)
+        if rel_y > 0.82 and scale < 0.18:
+            continue
+        # Near-black / underexposed patches → false positives & grey stickers
+        patch = frame[fy1:fy2, fx1:fx2]
+        if patch.size == 0:
+            continue
+        mean_l = float(cv2.cvtColor(patch, cv2.COLOR_BGR2LAB)[:, :, 0].mean())
+        if mean_l < 28.0:
+            continue
+        if mean_l < 42.0 and scale < 0.16:
+            continue
+        # Prefer dense MediaPipe meshes over sparse Haar synthetics
+        density = len(lm)
+        scored.append((scale, area, density, lm))
+
+    if not scored:
+        return []
+
+    scored.sort(key=lambda t: (t[0], t[1], t[2]), reverse=True)
+    primary_scale, _pa, primary_density, primary = scored[0]
+
+    # If primary is sparse Haar junk and nothing better exists, still allow it
+    # only when reasonably large — otherwise skip enhance (scene face is safer).
+    if primary_density < 120 and primary_scale < 0.16:
+        return []
+
+    # Wide group shot (3+ mid/far faces): enhancing 1–2 of N creates a
+    # two-quality look. Leave everyone on the scene stylize.
+    if len(scored) >= 3 and primary_scale < _FACE_GROUP_WIDE_SCALE:
+        return []
+    if len(scored) >= 2 and primary_scale < (_FACE_ENHANCE_MIN_SCALE + 0.04):
+        return []
+
+    kept = [primary]
+    for scale, area, density, lm in scored[1:]:
+        if len(kept) >= max(1, int(max_faces)):
+            break
+        # Secondaries must be clearly another person, not a false positive
+        if scale < primary_scale * 0.55:
+            continue
+        if density < 120 and primary_density >= 200:
+            continue
+        if scale < max(0.20, _FACE_ENHANCE_MIN_SCALE):
+            continue
+        kept.append(lm)
+    return kept
+
+
+
+def build_face_protect_mask(
+    faces: list[dict[int, tuple[int, int]]],
+    h: int,
+    w: int,
+    *,
+    expand: float = 1.14,
+) -> np.ndarray:
+    """Soft float32 [0,1] union of face ovals — used by style_harmonizer."""
+    protect = np.zeros((h, w), dtype=np.float32)
+    for lm in faces or []:
+        soft, _hard = _face_oval_mask(h, w, lm, expand=expand)
+        protect = np.maximum(protect, soft.astype(np.float32) / 255.0)
+    return protect
+
+
 
 
 def enhance_cartoon_face(
@@ -3087,31 +3643,76 @@ def enhance_cartoon_face(
     """
     if not FACE_ENHANCE_ENABLED:
         return canvas
-
     backend_key = (backend or "").strip().lower()
-    # animegan2: refresh landmarks every frame so the paste mask tracks nods/turns
-    # without the 2-frame EMA lag that exposes charcoal scene shadows at the edge.
-    detect_force = force or backend_key == "animegan2"
-    faces = detect_all_faces(source, force=detect_force)
+    if backend_key == "animegan2":
+        try:
+            from config.settings import ANIMEGAN2_FACE_CROP_ENABLED
+        except Exception:
+            ANIMEGAN2_FACE_CROP_ENABLED = False
+        if not ANIMEGAN2_FACE_CROP_ENABLED:
+            # Full-frame paprika already owns the face. Do not paste/tone-shift
+            # a second oval — that recreated grey circular "stickers".
+            _announce_engine("animegan-scene-skip")
+            return canvas
+
+    # Respect FACE_DETECT_INTERVAL / begin_frame priming. Forcing detect every
+    # animegan2 frame re-ran MediaPipe + segmentation (~2x slower) even though
+    # smoothed slots already track nods between detection ticks.
+    faces = detect_all_faces(source, force=force)
     if not faces:
         return canvas
-    faces = _filter_trackable_faces(faces, source.shape[1])
+    cx1, _, cx2, _ = _content_bbox(source)
+    faces = _filter_trackable_faces(
+        faces, source.shape[1], content_w=max(1, cx2 - cx1)
+    )
     if not faces:
         return canvas
-    faces = sorted(faces, key=_face_bbox_area, reverse=True)
+    faces = _suppress_nested_faces(faces, source)
+    if not faces:
+        return canvas
+
+    try:
+        from config.settings import MAX_TRACKED_FACES
+
+        max_faces = max(1, min(int(MAX_TRACKED_FACES), 2))
+    except Exception:
+        max_faces = 2
+    # Reliability first: only large, non-audience faces. Better a soft scene
+    # face than a grey floating sticker from a false-positive detection.
+    faces = _select_enhanceable_faces(faces, source, max_faces=max_faces)
+    if not faces:
+        return canvas
 
     params = _BACKEND_PARAMS.get((backend or "").strip().lower(), _BACKEND_PARAMS["toon"])
+
+    try:
+        from config.settings import ANIMEGAN_FACE_TRY_DCTNET, DCTNET_ENABLED
+    except Exception:
+        ANIMEGAN_FACE_TRY_DCTNET = True
+        DCTNET_ENABLED = False
 
     out = canvas
     for slot, lm in enumerate(faces):
         backend_key = (backend or "").strip().lower()
-        if backend_key != "animegan2":
-            yaw = _face_yaw_deg(lm)
-            if abs(yaw) > 58:
-                continue
+        yaw = _face_yaw_deg(lm)
+        face_scale = _face_scale_in_frame(lm, source)
+        # Strong side / far faces → skip crop paste; scene stylize is more
+        # stable for an audience (no warped eye/nose, no grey stickers).
+        if abs(yaw) > _FACE_ENHANCE_MAX_YAW:
+            continue
+        if face_scale < _FACE_ENHANCE_MIN_SCALE:
+            continue
 
         try:
             if backend_key == "animegan2":
+                if DCTNET_ENABLED and ANIMEGAN_FACE_TRY_DCTNET:
+                    dctnet_out = _stylize_face_dctnet(
+                        out, source, lm, strength=params["strength"]
+                    )
+                    if dctnet_out is not None:
+                        _announce_engine("dctnet")
+                        out = dctnet_out
+                        continue
                 _announce_engine("animegan-scene")
                 out = _stylize_face_animegan(
                     out,
