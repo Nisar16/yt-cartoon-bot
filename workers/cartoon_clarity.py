@@ -5,6 +5,82 @@ from __future__ import annotations
 import cv2
 import numpy as np
 
+_prev_polish: np.ndarray | None = None
+
+
+def reset_cartoon_polish_temporal() -> None:
+    global _prev_polish
+    _prev_polish = None
+
+
+def quantize_lab_cel(
+    bgr: np.ndarray,
+    *,
+    l_levels: int = 4,
+    ab_levels: int = 5,
+    mix: float = 0.75,
+) -> np.ndarray:
+    """Soft LAB posterize for cel-style flattening."""
+    lab = cv2.cvtColor(bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
+    for ch, levels in ((0, l_levels), (1, ab_levels), (2, ab_levels)):
+        lv = max(2, int(levels))
+        step = 255.0 / lv
+        q = np.floor(lab[:, :, ch] / step) * step + step * 0.5
+        lab[:, :, ch] = lab[:, :, ch] * (1.0 - mix) + q * mix
+    return cv2.cvtColor(np.clip(lab, 0, 255).astype(np.uint8), cv2.COLOR_LAB2BGR)
+
+
+def confident_structural_edges(gray: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Return (binary edges, soft confidence map in 0..1)."""
+    edges = cv2.Canny(gray, 70, 150)
+    edges = cv2.dilate(edges, np.ones((2, 2), np.uint8), 1)
+    conf = cv2.GaussianBlur(edges.astype(np.float32) / 255.0, (0, 0), 1.2)
+    return edges, conf
+
+
+def _hair_mass_mask(h: int, w: int, protect: np.ndarray) -> np.ndarray:
+    """Approximate hair band above / around a face protect mask."""
+    p = np.clip(protect.astype(np.float32), 0.0, 1.0)
+    if p.max() < 0.05:
+        return np.zeros((h, w), dtype=np.float32)
+    ys, xs = np.where(p > 0.25)
+    if len(ys) == 0:
+        return np.zeros((h, w), dtype=np.float32)
+    y0, y1 = int(ys.min()), int(ys.max())
+    x0, x1 = int(xs.min()), int(xs.max())
+    band = np.zeros((h, w), dtype=np.float32)
+    top = max(0, y0 - int(0.35 * (y1 - y0 + 1)))
+    band[top:y0, x0:x1] = 1.0
+    band = cv2.GaussianBlur(band, (0, 0), 8.0)
+    band *= np.clip(1.0 - p * 0.85, 0.0, 1.0)
+    return band
+
+
+def _low_detail_background_mask(bgr: np.ndarray, protect: np.ndarray) -> np.ndarray:
+    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+    lap = cv2.Laplacian(gray, cv2.CV_32F)
+    var = cv2.GaussianBlur(lap * lap, (0, 0), 3.0)
+    flat = (var < 40.0).astype(np.float32)
+    flat *= np.clip(1.0 - protect, 0.0, 1.0)
+    return cv2.GaussianBlur(flat, (0, 0), 6.0)
+
+
+def _neck_shadow_mask(h: int, w: int, protect: np.ndarray) -> np.ndarray:
+    p = np.clip(protect.astype(np.float32), 0.0, 1.0)
+    if p.max() < 0.05:
+        return np.zeros((h, w), dtype=np.float32)
+    ys, xs = np.where(p > 0.25)
+    if len(ys) == 0:
+        return np.zeros((h, w), dtype=np.float32)
+    y0, y1 = int(ys.min()), int(ys.max())
+    x0, x1 = int(xs.min()), int(xs.max())
+    neck = np.zeros((h, w), dtype=np.float32)
+    bottom = min(h, y1 + int(0.28 * (y1 - y0 + 1)))
+    neck[y1:bottom, x0:x1] = 1.0
+    neck = cv2.GaussianBlur(neck, (0, 0), 7.0)
+    neck *= np.clip(1.0 - p * 0.7, 0.0, 1.0)
+    return neck
+
 
 def preprocess_for_cartoon(bgr: np.ndarray) -> np.ndarray:
     """
@@ -108,6 +184,7 @@ def apply_clean_cartoon_finish(
     sat_boost: float = 1.10,
     face_sharp: float = 1.95,
     body_sharp: float = 1.55,
+    faces=None,  # accepted for API compat with style_harmonizer; unused
 ) -> np.ndarray:
     """
     Light cel polish tuned for talking-head clips — clarity over heavy stylization.

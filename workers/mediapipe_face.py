@@ -202,6 +202,13 @@ def landmarks_from_bbox(bbox: tuple[int, int, int, int]) -> dict[int, tuple[int,
     for i, lx in enumerate(range(cx - mouth_w, cx + mouth_w + 1, max(1, mouth_w // 2))):
         if i < len(_UPPER_LIP):
             pts[_UPPER_LIP[i]] = (lx, mouth_y)
+    # Ensure 5-point alignment keys exist (eyes already set; mouth corners + nose)
+    pts[61] = (cx - mouth_w, mouth_y)
+    pts[291] = (cx + mouth_w, mouth_y)
+    pts[1] = (cx, fy + int(fh * 0.55))
+    pts[2] = (cx, fy + int(fh * 0.58))
+    pts[98] = (cx - max(2, fw // 16), fy + int(fh * 0.56))
+    pts[327] = (cx + max(2, fw // 16), fy + int(fh * 0.56))
     oval = _FACE_OVAL
     for i, ang in enumerate(np.linspace(0, 2 * np.pi, len(oval), endpoint=False)):
         ox = cx + int(np.cos(ang) * fw * 0.46)

@@ -40,14 +40,14 @@ _RIGHT_IRIS = [473, 474, 475, 476, 477]
 _haar_eyes = None
 _frame_counter = 0
 _smooth_points: dict[int, tuple[float, float]] | None = None
-_BBOX_EMA = 0.80
-_use_video_landmarker = True   # VIDEO mode: ~5ms/frame vs ~30ms IMAGE mode
+_BBOX_EMA = 0.62
+_use_video_landmarker = False
 
 # Multi-face tracking — independent state from the single-face path above
 # so existing single-face callers (ink-protect mask, etc.) are unaffected.
 _multi_frame_counter = 0
 _face_slots: list["_FaceSlot"] = []
-_MAX_MISSED_TICKS = 15   # was 1: one missed MediaPipe tick dropped the slot → face pop
+_MAX_MISSED_TICKS = 1
 _last_cut_frame_small: np.ndarray | None = None
 _CUT_DIFF_THRESHOLD = 40.0
 _cached_seg_mask: np.ndarray | None = None
@@ -82,6 +82,11 @@ def end_frame() -> None:
     """Clear the per-frame face prime so the next begin_frame starts fresh."""
     global _primed_faces
     _primed_faces = None
+
+
+def get_primed_faces() -> list | None:
+    """Return faces from the current begin_frame() prime, if any."""
+    return _primed_faces
 
 
 def reset_face_overlay_tracker() -> None:
@@ -314,10 +319,33 @@ def detect_all_faces(bgr: np.ndarray, *, force: bool = False) -> list[dict[int, 
             for slot in _face_slots
         ]
 
-    raw = detect_all_face_landmarks_mediapipe(bgr, video_mode=_use_video_landmarker)
+    # 360p talking-heads often miss MediaPipe entirely — detect on an
+    # upscaled copy, then map landmarks back to the real frame coords.
+    det_bgr = bgr
+    inv_scale = 1.0
+    h0, w0 = bgr.shape[:2]
+    min_side = min(h0, w0)
+    if min_side > 0 and min_side < 480:
+        inv_scale = min_side / 480.0
+        scale = 480.0 / min_side
+        det_bgr = cv2.resize(
+            bgr,
+            (max(1, int(round(w0 * scale))), max(1, int(round(h0 * scale)))),
+            interpolation=cv2.INTER_CUBIC,
+        )
+
+    raw = detect_all_face_landmarks_mediapipe(det_bgr, video_mode=_use_video_landmarker)
     if not raw:
-        single = _landmarks_from_haar(bgr)
+        single = _landmarks_from_haar(det_bgr)
         raw = [single] if single is not None else []
+    if raw and inv_scale != 1.0:
+        raw = [
+            {
+                k: (int(round(x * inv_scale)), int(round(y * inv_scale)))
+                for k, (x, y) in lm.items()
+            }
+            for lm in raw
+        ]
     if cut:
         # Hard cut: don't let a stale slot "catch" the new face's momentary
         # position and drag it in — start every slot fresh this tick.
@@ -354,17 +382,47 @@ def _face_oval_points(lm: dict[int, tuple[int, int]]) -> np.ndarray | None:
 def _face_oval_mask(
     h: int, w: int, lm: dict[int, tuple[int, int]], expand: float = 1.08
 ) -> tuple[np.ndarray, np.ndarray]:
+    """Landmark oval with side-profile bias toward the back of the head."""
     oval = _face_oval_points(lm)
     hard = np.zeros((h, w), dtype=np.uint8)
     soft = np.zeros((h, w), dtype=np.uint8)
     if oval is None:
         return soft, hard
-    cx = int(oval[:, 0].mean())
-    cy = int(oval[:, 1].mean())
+    cx = float(oval[:, 0].mean())
+    cy = float(oval[:, 1].mean())
+
+    try:
+        from config.settings import FACE_PROFILE_EXPAND
+
+        profile_expand = float(FACE_PROFILE_EXPAND)
+    except Exception:
+        profile_expand = 0.22
+
+    nose = lm.get(4) or lm.get(1)
+    l_ear, r_ear = lm.get(234), lm.get(454)
+    if nose and l_ear and r_ear and profile_expand > 0:
+        left_dist = abs(float(nose[0]) - float(l_ear[0]))
+        right_dist = abs(float(nose[0]) - float(r_ear[0]))
+        face_w = max(float(oval[:, 0].max() - oval[:, 0].min()), 1.0)
+        if left_dist / (right_dist + 1e-6) > 2.2:
+            # Looking right -> expand left (back of head / ear / headphones)
+            cx -= face_w * profile_expand * 0.55
+            expand = float(expand) + profile_expand * 0.35
+        elif right_dist / (left_dist + 1e-6) > 2.2:
+            cx += face_w * profile_expand * 0.55
+            expand = float(expand) + profile_expand * 0.35
+
     scaled = oval.copy().astype(np.float32)
     scaled[:, 0] = cx + (scaled[:, 0] - cx) * expand
     scaled[:, 1] = cy + (scaled[:, 1] - cy) * expand
-    cv2.fillConvexPoly(hard, scaled.astype(np.int32), 255)
+    face_h = float(oval[:, 1].max() - oval[:, 1].min())
+    scaled[:, 1] = np.where(
+        scaled[:, 1] < cy,
+        scaled[:, 1] - face_h * 0.08,
+        scaled[:, 1] + face_h * 0.04,
+    )
+    pts = np.clip(scaled, [0, 0], [w - 1, h - 1]).astype(np.int32)
+    cv2.fillConvexPoly(hard, pts, 255)
     soft = cv2.GaussianBlur(hard, (0, 0), 4.0)
     return soft, hard
 
