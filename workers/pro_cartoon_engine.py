@@ -1,9 +1,9 @@
-"""
-Pro cartoon — White-box scene (inked + flat-finished) + cel-shaded face.
+﻿"""
+Pro cartoon â€” White-box scene (inked + flat-finished) + cel-shaded face.
 
 White-box renders the full scene; the face is then handled centrally by
 workers.face_enhance.enhance_cartoon_face, which converts the real source
-face directly into a flat cel cartoon masked to the landmark face oval — no
+face directly into a flat cel cartoon masked to the landmark face oval â€” no
 second AI model, no square/circle paste mask, so there is no halo seam.
 """
 
@@ -49,8 +49,8 @@ def reset_pro_tracker() -> None:
 def _face_protect_mask(bgr: np.ndarray, bbox: tuple | None, h: int, w: int) -> np.ndarray:
     """
     Interior face zone(s) kept free of ink darkening (avoids black halos on
-    features). Prefers the landmark face oval — which follows the actual
-    jaw/hairline — over a bbox ellipse, so the protected zone's edge can't
+    features). Prefers the landmark face oval â€” which follows the actual
+    jaw/hairline â€” over a bbox ellipse, so the protected zone's edge can't
     trace a visible geometric circle once the surrounding scene gets inked.
     Unioned across every face on screen so co-hosted/interview footage
     protects all speakers, not just one.
@@ -98,13 +98,13 @@ class ProCartoonStylizer:
 
     def _ink_body(self, img: np.ndarray, face_protect: np.ndarray, strength: float) -> np.ndarray:
         """
-        Cartoon ink on scene edges — face zone skips the edge-line pattern
+        Cartoon ink on scene edges â€” face zone skips the edge-line pattern
         (so no ink stroke can cross an eye/mouth before face_enhance even
         runs) but still gets the same baseline dimming as the rest of the
         scene.
 
         Previously the fully-protected zone was left at 1.0x (completely
-        undimmed) while everywhere else got dimmed to `1 - strength` — a
+        undimmed) while everywhere else got dimmed to `1 - strength` â€” a
         flat brightness island sitting in a slightly darker scene, which
         is exactly what a soft Gaussian-blurred edge reads as: a glowing
         halo around the head. Blending toward the same baseline dimming
@@ -189,7 +189,7 @@ def cartoonify_video_pro(input_video: str, output_video: str) -> str | None:
 
     base        = os.path.splitext(output_video)[0]
     silent_path = base + "_silent.mp4"
-    audio_path  = base + "_audio.aac"
+    audio_path  = base + "_audio.wav"
 
     has_audio = extract_audio(input_video, audio_path)
 
@@ -210,19 +210,19 @@ def cartoonify_video_pro(input_video: str, output_video: str) -> str | None:
         f"wb={sty._wb_max}px"
     )
 
-    # ── Producer-consumer pipeline ──────────────────────────────────────────
+    # â”€â”€ Producer-consumer pipeline â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
     # White-box runs on the CPU; AnimeGAN face runs on the GPU. In the old
-    # sequential loop they strictly alternated: CPU finishes → GPU starts →
+    # sequential loop they strictly alternated: CPU finishes â†’ GPU starts â†’
     # CPU starts again. Each processor spent half its time idle waiting for
     # the other. A two-thread pipeline lets them overlap:
     #
-    #   Producer thread (CPU): read frame → run White-box → put into queue
-    #   Consumer / main thread (GPU): take from queue → run face pass → write
+    #   Producer thread (CPU): read frame â†’ run White-box â†’ put into queue
+    #   Consumer / main thread (GPU): take from queue â†’ run face pass â†’ write
     #
     # The queue has a small maximum size (QUEUE_DEPTH) so the CPU never reads
     # too far ahead and wastes memory. The net effect: instead of paying
     # CPU_time + GPU_time per frame, we pay max(CPU_time, GPU_time) once the
-    # pipeline is primed — a real ~1.3× speedup on this hardware as profiled.
+    # pipeline is primed â€” a real ~1.3Ã— speedup on this hardware as profiled.
     #
     # Sentinel value signals the consumer that the producer is done.
     QUEUE_DEPTH = 4   # frames buffered between the two stages

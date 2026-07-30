@@ -6,7 +6,13 @@ configure_ml_environment()
 
 from workers.temp_clip_generator import generate_temp_clip
 from workers.cartoonify import cartoonify_video
-from config.settings import QUEUE_FILE
+from config.settings import (
+    QUEUE_FILE,
+    YOUTUBE_ENABLED,
+    AUTO_UPLOAD,
+    INSTAGRAM_ENABLED,
+    AUTO_UPLOAD_INSTAGRAM,
+)
 from utils.file_manager import ensure_directories
 from workers.downloader import download_video
 from workers.transcriber import transcribe_video
@@ -135,8 +141,54 @@ def main():
 
         print("Total shorts created:", len(shorts))
 
+        # Two-step workflow by default (AUTO_UPLOAD*=false):
+        #   1) main_controller.py      -> generate shorts, then STOP
+        #   2) uploader.py             -> YouTube when ready
+        #   3) instagram_uploader.py   -> Instagram when ready
+        if YOUTUBE_ENABLED and AUTO_UPLOAD and shorts:
+            print("\n── Auto-upload to YouTube ──────────────────")
+            try:
+                from workers.uploader import upload_pending
+
+                results = upload_pending(paths=shorts)
+                for r in results:
+                    if r.url:
+                        print(f"Video URL:\n{r.url}")
+            except Exception as exc:
+                print(f"YouTube upload skipped: {exc}")
+
+        if INSTAGRAM_ENABLED and AUTO_UPLOAD_INSTAGRAM and shorts:
+            print("\n── Auto-upload to Instagram ────────────────")
+            try:
+                from workers.uploader import upload_pending_instagram
+                from workers.uploader.instagram_accounts import list_accounts
+
+                accounts = list_accounts()
+                if not accounts:
+                    print("No Instagram account connected. Run: python setup_instagram.py")
+                else:
+                    results = upload_pending_instagram(
+                        paths=shorts, account=accounts[0]
+                    )
+                    for r in results:
+                        if r.url:
+                            print(f"Reel URL:\n{r.url}")
+            except Exception as exc:
+                print(f"Instagram upload skipped: {exc}")
+
+        if shorts and not (
+            (YOUTUBE_ENABLED and AUTO_UPLOAD)
+            or (INSTAGRAM_ENABLED and AUTO_UPLOAD_INSTAGRAM)
+        ):
+            print("\nGeneration complete. Upload is a separate step.")
+            print("When ready, run:")
+            print("  python uploader.py              # YouTube")
+            print("  python instagram_uploader.py    # Instagram")
+
         _release_ml_models()
-        
+
+    print("\n========== SHORTS BOT FINISHED ==========\n")
 
 if __name__ == "__main__":
     main()
+

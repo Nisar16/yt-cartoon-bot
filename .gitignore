@@ -19,17 +19,34 @@ scripts/.venv/
 # Secrets & credentials (never commit)
 .env
 client_secret.json
+token.json
 token.pickle
 cookies.txt
 *.pickle
+
+# Upload history / logs (local machine state)
+logs/
+storage/uploads/uploaded_history.json
+storage/uploads/youtube_channels.json
+storage/uploads/youtube_tokens/
+storage/uploads/instagram_accounts.json
+storage/uploads/instagram_tokens/
 
 # Empty / cache-only paths
 storage/clips/
 storage/models/**/.cache/
 
+# RVC / voice model weights (large binaries — keep README only)
+models/rvc/**/*.pth
+models/rvc/**/*.index
+models/rvc/**/*.pt
+models/rvc/**/*.onnx
+models/rvc/_wheels/
+
 # IDE / OS
 .idea/
-.vscode/
+.vscode/*
+!.vscode/settings.json
 *.swp
 Thumbs.db
 Desktop.ini

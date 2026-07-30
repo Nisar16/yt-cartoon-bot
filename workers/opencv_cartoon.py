@@ -1,5 +1,5 @@
-"""
-OpenCV cartoon effect (no ML) — fast fallback when GPU/models unavailable.
+﻿"""
+OpenCV cartoon effect (no ML) â€” fast fallback when GPU/models unavailable.
 """
 
 import cv2
@@ -172,7 +172,7 @@ def _process_frame_opencv(frame: np.ndarray) -> np.ndarray:
 
 
 def stylize_frame_opencv(frame: np.ndarray) -> np.ndarray:
-    """Public entry — cartoonize one frame with the OpenCV pipeline."""
+    """Public entry â€” cartoonize one frame with the OpenCV pipeline."""
     from workers.opencv_cartoon import _process_frame_opencv
 
     return _process_frame_opencv(frame)
@@ -183,7 +183,7 @@ def cartoonify_video_opencv(input_video: str, output_video: str) -> str | None:
 
     base        = os.path.splitext(output_video)[0]
     silent_path = base + "_silent.mp4"
-    audio_path  = base + "_audio.aac"
+    audio_path  = base + "_audio.wav"
 
     print("Extracting audio...")
     has_audio = extract_audio(input_video, audio_path)
@@ -196,7 +196,7 @@ def cartoonify_video_opencv(input_video: str, output_video: str) -> str | None:
         print(f"[ERROR] {exc}")
         return None
 
-    print(f"📹 {width}×{height} @ {fps:.1f} fps | OpenCV cartoon")
+    print(f"ðŸ“¹ {width}Ã—{height} @ {fps:.1f} fps | OpenCV cartoon")
     frame_count = 0
     _t_start = time.time()
     while True:

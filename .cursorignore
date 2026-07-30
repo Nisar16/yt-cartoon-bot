@@ -1,0 +1,85 @@
+# Cursor indexing — keep AI/search off huge generated + model trees.
+# Does NOT affect the bot runtime (Python still reads/writes these paths).
+# NOTE: storage/shorts_output is intentionally NOT ignored so @ can attach shorts .mp4
+
+# --- Virtual envs / build ---
+.venv/
+.venv-amd/
+venv/
+env/
+__pycache__/
+*.py[cod]
+build/
+dist/
+*.egg-info/
+
+# --- Runtime storage (everything except shorts_output) ---
+storage/temp_clips/
+storage/downloads/
+storage/clips/
+storage/models/
+storage/audio_beds/
+storage/transcripts/
+storage/uploads/
+
+logs/
+queue/*.lock
+
+# --- ML weights / checkpoints (multi-GB) ---
+models/
+weights/
+third_party/
+**/checkpoints/
+**/.cache/
+
+# --- Media elsewhere (NOT under storage/shorts_output) ---
+storage/temp_clips/**
+storage/downloads/**
+storage/clips/**
+*.avi
+*.mov
+*.mkv
+*.webm
+*.m4a
+*.aac
+*.wav
+*.flac
+*.mp3
+*.ogg
+*.jpg
+*.jpeg
+*.png
+*.gif
+*.webp
+*.bmp
+*.tiff
+*.psd
+*.onnx
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+*.bin
+*.h5
+*.pb
+*.tflite
+
+# --- Temp / OS / IDE noise ---
+tmp/
+temp/
+*.tmp
+*.temp
+*.bak
+*.log
+Thumbs.db
+Desktop.ini
+.idea/
+New folder/
+
+# --- Secrets / tokens (never index) ---
+.env
+client_secret.json
+token.json
+token.pickle
+cookies.txt
+*.pickle

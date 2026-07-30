@@ -32,6 +32,10 @@ onnxruntime-directml>=1.17.0
 # installed, face_enhance.py automatically falls back to AnimeGAN.
 modelscope>=1.9.0
 
+# Optional face restore (workers/face_restore.py). Without this, the pipeline
+# uses a built-in OpenCV upsample+unsharp restore (FACE_RESTORE_METHOD=opencv/auto).
+# gfpgan>=1.3.8
+
 # Video download (workers/downloader.py)
 yt-dlp>=2024.1.0
 
@@ -41,3 +45,24 @@ openai-whisper>=20231117
 # Metadata / SEO title-description generation (workers/metadata_generator.py)
 groq>=0.9.0
 openai>=1.0.0
+
+# Optional: VOICE_MODE=redub (Whisper text → Edge-TTS new voice)
+edge-tts>=6.1.0
+
+# Voice copyright pipeline: Demucs stems (+ optional RVC — install separately)
+demucs>=4.0.0
+soundfile>=0.12.0
+librosa>=0.10.0
+# Optional RVC v2 (timbre conversion). Windows notes:
+#   1) pip install models/rvc/_wheels/fairseq-*.whl   (prebuilt; avoids MSVC)
+#   2) pip install rvc-python --no-deps
+#   3) pip install faiss-cpu praat-parselmouth pyworld torchcrepe av ffmpeg-python loguru
+#   4) python scripts/download_voice_models.py
+# Default speaker model: models/rvc/vctk_p226/Mp226.pth (VCTK open-data sample)
+# rvc-python>=0.1.5
+
+
+# YouTube upload (uploader.py)
+google-api-python-client>=2.100.0
+google-auth-oauthlib>=1.1.0
+google-auth-httplib2>=0.2.0

@@ -1,0 +1,50 @@
+{
+  "git.enabled": false,
+  "files.watcherExclude": {
+    "**/.git/objects/**": true,
+    "**/.git/subtree-cache/**": true,
+    "**/.venv/**": true,
+    "**/.venv-amd/**": true,
+    "**/venv/**": true,
+    "**/__pycache__/**": true,
+    "**/storage/**": true,
+    "**/logs/**": true,
+    "**/models/**": true,
+    "**/weights/**": true,
+    "**/third_party/**": true,
+    "**/New folder/**": true,
+    "**/*.mp4": true,
+    "**/*.wav": true,
+    "**/*.aac": true,
+    "**/*.onnx": true,
+    "**/*.pt": true,
+    "**/*.pth": true,
+    "**/*.ckpt": true
+  },
+  "search.exclude": {
+    "**/.venv": true,
+    "**/.venv-amd": true,
+    "**/venv": true,
+    "**/storage/temp_clips": true,
+    "**/storage/downloads": true,
+    "**/storage/clips": true,
+    "**/storage/models": true,
+    "**/storage/audio_beds": true,
+    "**/storage/transcripts": true,
+    "**/storage/uploads": true,
+    "**/logs": true,
+    "**/models": true,
+    "**/weights": true,
+    "**/third_party": true,
+    "**/*.wav": true,
+    "**/*.onnx": true,
+    "**/*.pt": true,
+    "**/*.pth": true
+  },
+  "files.exclude": {
+    "**/.venv": true,
+    "**/.venv-amd": true,
+    "**/__pycache__": true,
+    "**/New folder": true
+  }
+}

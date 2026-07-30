@@ -1,4 +1,4 @@
-"""
+﻿"""
 White-box Cartoonization (TensorFlow SavedModel).
 
 Model: https://huggingface.co/sayakpaul/whitebox-cartoonizer
@@ -6,13 +6,13 @@ Requires: pip install tensorflow huggingface_hub
 
 GPU inference: TensorFlow itself has no GPU backend on native Windows for
 TF >= 2.11 (no CUDA, and the old tensorflow-directml-plugin is a
-discontinued, Python-3.10-only project — not usable on modern
+discontinued, Python-3.10-only project â€” not usable on modern
 environments). Microsoft's actively maintained replacement for DirectML
 acceleration is ONNX Runtime, so the SavedModel is converted to ONNX once
 (cached on disk next to the model) and then executed via
 onnxruntime-directml on the GPU. If either `tf2onnx`/`onnxruntime` isn't
 installed, or conversion/session-creation fails for any reason, this
-transparently falls back to the CPU TensorFlow path — same model, same
+transparently falls back to the CPU TensorFlow path â€” same model, same
 output, just slower.
 """
 
@@ -51,7 +51,7 @@ _onnx_output_name: str | None = None
 _onnx_unavailable = False
 _ONNX_FILENAME = "whitebox_dml.onnx"
 
-# See WHITEBOX_SCENE_INTERVAL in config/settings.py for the rationale —
+# See WHITEBOX_SCENE_INTERVAL in config/settings.py for the rationale â€”
 # this cache lets pro/whitebox/hybrid skip the expensive CPU-only TF
 # forward pass on most frames of static/talking-head footage.
 _scene_cache_body: np.ndarray | None = None
@@ -136,7 +136,7 @@ def _convert_to_onnx(model_dir: str) -> str | None:
         return onnx_path
 
     try:
-        import tf2onnx  # noqa: F401 — presence check; invoked via CLI below for API stability
+        import tf2onnx  # noqa: F401 â€” presence check; invoked via CLI below for API stability
     except ImportError:
         return None
 
@@ -175,7 +175,7 @@ def _try_enable_onnx_gpu(model_dir: str) -> None:
     DirectML execution provider instead of CPU TensorFlow. Any failure
     anywhere in this path (missing packages, conversion error, DirectML
     unavailable) just leaves `_onnx_session` as None, and
-    stylize_frame_whitebox keeps using the already-working TF path — this
+    stylize_frame_whitebox keeps using the already-working TF path â€” this
     function is purely additive, never load-bearing.
     """
     global _onnx_session, _onnx_input_name, _onnx_output_name, _onnx_unavailable
@@ -220,7 +220,7 @@ def _try_enable_onnx_gpu(model_dir: str) -> None:
         sess_opts.enable_cpu_mem_arena = False
         sess_opts.add_session_config_entry("session.arena_extend_strategy", "kSameAsRequested")
         session = ort.InferenceSession(onnx_path, sess_options=sess_opts, providers=providers)
-        # Cheap warmup call at a realistic (multiple-of-8) size — surfaces
+        # Cheap warmup call at a realistic (multiple-of-8) size â€” surfaces
         # any op-support/shape problems now, at load time, rather than on
         # the first real video frame. A genuine runtime failure on real
         # frames is still caught and falls back per-call (see
@@ -261,7 +261,7 @@ def _run_onnx(inp: np.ndarray) -> np.ndarray | None:
     """Returns the raw [-1, 1]-range network output via ONNX Runtime
     DirectML, or None if it's unavailable/fails (caller falls back to TF).
     A runtime failure here (as opposed to the load-time warmup check)
-    permanently disables the ONNX path for the rest of the process — no
+    permanently disables the ONNX path for the rest of the process â€” no
     point retrying a broken session on every subsequent frame."""
     global _onnx_session, _onnx_unavailable
     if _onnx_session is None:
@@ -285,7 +285,7 @@ def stylize_frame_whitebox(
 ) -> np.ndarray:
     max_side = max_side or WHITEBOX_MAX_SIDE
     # The GPU (ONNX/DirectML) path uses a smaller working resolution than
-    # the CPU path — see WHITEBOX_GPU_MAX_SIDE in config/settings.py for
+    # the CPU path â€” see WHITEBOX_GPU_MAX_SIDE in config/settings.py for
     # why. Decided up front so we resize once, at whichever resolution the
     # path we're about to take actually needs.
     if _onnx_session is not None:
@@ -373,7 +373,7 @@ def cartoonify_video_whitebox(input_video: str, output_video: str) -> str | None
 
     base        = os.path.splitext(output_video)[0]
     silent_path = base + "_silent.mp4"
-    audio_path  = base + "_audio.aac"
+    audio_path  = base + "_audio.wav"
 
     print("Extracting audio...")
     has_audio = extract_audio(input_video, audio_path)

@@ -10,10 +10,13 @@ from config.settings import (
     SHORTS_OUTPUT_DIR,
     SHORT_RESOLUTION,
     SHORT_FG_HEIGHT,
+    VOICE_MODE,
+    VOICE_TRANSFORM_ENABLED,
 )
 from workers.metadata_generator import generate_metadata, save_metadata
 from workers.temp_clip_generator import generate_temp_clip
 from workers.cartoonify import cartoonify_video
+from workers.transcriber import output_language_for
 
 
 # ─────────────────────────────────────────────
@@ -21,15 +24,27 @@ from workers.cartoonify import cartoonify_video
 # ─────────────────────────────────────────────
 
 def escape_text(text: str) -> str:
-    return (
-        text.replace("\\", "\\\\")
-            .replace(":", "\\:")
-            .replace("'", "\\'")
-            .replace(",", "\\,")
-            .replace("[", "\\[")
-            .replace("]", "\\]")
-    )
+    """Make a string safe for FFmpeg drawtext=text='...'.
 
+    Apostrophes cannot be reliably escaped inside single-quoted drawtext
+    values on Windows filtergraphs - they terminate the quote early and
+    cascade into Invalid argument / broken subtitles= paths. Strip them.
+    """
+    if text is None:
+        return ""
+    s = str(text)
+    for ch in ("'", '’', '‘', '`', '´', '"', '“', '”'):
+        s = s.replace(ch, "")
+    s = s.replace('\n', " ").replace('\r', " ")
+    s = (
+        s.replace('\\', '\\\\')
+        .replace(':', '\\:')
+        .replace(',', '\\,')
+        .replace('[', '\\[')
+        .replace(']', '\\]')
+        .replace('%', '%%')
+    )
+    return s.strip()
 
 def escape_subtitle_path(path: str) -> str:
     """
@@ -217,24 +232,26 @@ def create_shorts(
     transcript,
     channel_name="YourChannel",
     add_subtitles=True,
+    start_index: int = 0,
 ):
     shorts_paths = []
     width, height = SHORT_RESOLUTION
 
     for index, clip in enumerate(highlights):
+        short_num = start_index + index + 1
 
-        part_text = f"PART {index + 1}"
+        part_text = f"PART {short_num}"
         start, end = clip["start"], clip["end"]
 
-        output_file   = os.path.join(SHORTS_OUTPUT_DIR, f"{video_id}_short_{index+1}.mp4")
-        subtitle_file = os.path.join(SHORTS_OUTPUT_DIR, f"{video_id}_short_{index+1}.srt")
-        cartoon_file  = os.path.join(SHORTS_OUTPUT_DIR, f"{video_id}_cartoon_{index+1}.mp4")
+        output_file   = os.path.join(SHORTS_OUTPUT_DIR, f"{video_id}_short_{short_num}.mp4")
+        subtitle_file = os.path.join(SHORTS_OUTPUT_DIR, f"{video_id}_short_{short_num}.srt")
+        cartoon_file  = os.path.join(SHORTS_OUTPUT_DIR, f"{video_id}_cartoon_{short_num}.mp4")
 
-        print(f"\n── Creating short {index + 1} ──────────────────────")
+        print(f"\n── Creating short {short_num} ──────────────────────")
 
         # ── Temp clip ─────────────────────────────────────────────────────
         print("  Generating temp clip…")
-        temp_clip = generate_temp_clip(video_path, start, end, video_id, index)
+        temp_clip = generate_temp_clip(video_path, start, end, video_id, start_index + index)
         if temp_clip is None:
             print("  ❌ Temp clip failed, skipping.")
             continue
@@ -258,11 +275,31 @@ def create_shorts(
             for s in transcript["segments"]
             if not (s["end"] < start or s["start"] > end)
         )
-        save_metadata(video_id, index, generate_metadata(clip_text), SHORTS_OUTPUT_DIR)
+        source_lang = (transcript.get("language") or "en").strip().lower() or "en"
+        meta_lang = (
+            transcript.get("output_language")
+            or output_language_for(source_lang)
+        )
+        print(
+            f"  Language: spoken={source_lang} captions/meta={meta_lang}"
+        )
+        print("  Generating metadata (SEO title/tags)...")
+        metadata = generate_metadata(
+            clip_text, part_number=short_num, language=meta_lang
+        )
+        if isinstance(metadata, dict):
+            metadata["source_language"] = source_lang
+            metadata["language"] = meta_lang
+        save_metadata(video_id, short_num - 1, metadata, SHORTS_OUTPUT_DIR)
 
+        print("  Muxing final short (FFmpeg overlays)...")
         # ── Hook text ─────────────────────────────────────────────────────
-        # escape_text handles colon/comma/bracket escaping for drawtext
-        hook = escape_text(generate_hook(clip_text))
+        # Prefer LLM/local SEO hook from metadata; fall back to random bank.
+        # escape_text strips apostrophes (e.g. WON'T) that break FFmpeg drawtext.
+        hook_raw = (metadata or {}).get("hook") or generate_hook(clip_text)
+        hook = escape_text(hook_raw)
+        if not hook:
+            hook = escape_text(generate_hook(clip_text))
         part_escaped = escape_text(part_text)
         channel_escaped = escape_text(f"@{channel_name}")
 
@@ -295,12 +332,36 @@ def create_shorts(
             f"x=w-tw-25:y=h-th-30[final]"
         )
 
+        # Optional redub: replace cartoon audio with Edge-TTS (new voice).
+        # Transform mode already ran inside cartoonify → finalize_video.
+        redub_audio = None
+        if VOICE_TRANSFORM_ENABLED and VOICE_MODE == "redub" and clip_text.strip():
+            redub_audio = os.path.join(
+                SHORTS_OUTPUT_DIR, f"{video_id}_redub_{short_num}.aac"
+            )
+            try:
+                from workers.voice_transform import redub_audio_from_text
+
+                if not redub_audio_from_text(clip_text, end - start, redub_audio):
+                    redub_audio = None
+            except Exception as exc:
+                print(f"  [WARN] voice redub skipped: {exc}")
+                redub_audio = None
+
         command = [
             "ffmpeg", "-y",
             "-i", cartoon_file,
+        ]
+        if redub_audio and os.path.isfile(redub_audio):
+            command += ["-i", redub_audio]
+            audio_map = ["-map", "1:a:0", "-shortest"]
+        else:
+            audio_map = ["-map", "0:a?"]
+
+        command += [
             "-filter_complex", filter_complex,
             "-map", "[final]",
-            "-map", "0:a?",
+            *audio_map,
             "-c:v", "libx264",
             "-preset", FFMPEG_PRESET,
             "-crf", str(FINAL_CRF),
@@ -312,19 +373,24 @@ def create_shorts(
             output_file,
         ]
 
+        ffmpeg_ok = False
         try:
             subprocess.run(command, check=True, capture_output=True, text=True)
             print(f"  ✅ Short saved: {output_file}")
             shorts_paths.append(output_file)
+            ffmpeg_ok = True
 
         except subprocess.CalledProcessError as e:
             print("  ❌ FFmpeg error:")
             print(e.stderr[-1500:] if e.stderr else str(e))
 
         finally:
-            for path in (temp_clip, cartoon_file):
+            # Always drop temp/redub; keep cartoon on FFmpeg failure for faster retry
+            for path in (temp_clip, redub_audio):
                 if path and os.path.exists(path):
                     os.remove(path)
+            if ffmpeg_ok and cartoon_file and os.path.exists(cartoon_file):
+                os.remove(cartoon_file)
             if add_subtitles and os.path.exists(subtitle_file):
                 os.remove(subtitle_file)
 

@@ -1,5 +1,4 @@
 import os
-import shutil
 
 from config.settings import (
     STORAGE_DIR,
@@ -7,6 +6,8 @@ from config.settings import (
     CLIPS_DIR,
     SHORTS_OUTPUT_DIR,
     TRANSCRIPTS_DIR,
+    UPLOADS_DIR,
+    LOGS_DIR,
 )
 
 
@@ -14,13 +15,18 @@ def ensure_directories():
     """
     Create all required storage directories if they do not exist.
     """
-
+    yt_tokens = os.path.join(UPLOADS_DIR, "youtube_tokens")
+    ig_tokens = os.path.join(UPLOADS_DIR, "instagram_tokens")
     folders = [
         STORAGE_DIR,
         DOWNLOADS_DIR,
         CLIPS_DIR,
         SHORTS_OUTPUT_DIR,
         TRANSCRIPTS_DIR,
+        UPLOADS_DIR,
+        yt_tokens,
+        ig_tokens,
+        LOGS_DIR,
     ]
 
     for folder in folders:

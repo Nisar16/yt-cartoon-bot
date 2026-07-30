@@ -23,9 +23,16 @@ def probe_duration(path: str) -> float | None:
 
 
 def extract_audio(input_video: str, audio_path: str) -> bool:
+    """
+    Extract PCM WAV for Demucs/librosa/torchaudio.
+    AAC intermediates fail on Windows with "Format not recognised".
+    """
     cmd = [
         "ffmpeg", "-y", "-i", input_video,
-        "-vn", "-acodec", "aac", "-b:a", "192k",
+        "-vn",
+        "-acodec", "pcm_s16le",
+        "-ar", "44100",
+        "-ac", "2",
         audio_path,
     ]
     return subprocess.run(cmd, capture_output=True).returncode == 0
@@ -56,6 +63,16 @@ def finalize_video(
     has_audio: bool,
 ) -> None:
     if has_audio and os.path.exists(audio_path):
+        try:
+            from config.settings import VOICE_MODE, VOICE_TRANSFORM_ENABLED
+            from workers.voice_transform import transform_audio_inplace
+
+            if VOICE_TRANSFORM_ENABLED and VOICE_MODE == "transform":
+                if not transform_audio_inplace(audio_path):
+                    print("  [WARN] voice transform failed — muxing original audio")
+        except Exception as exc:
+            print(f"  [WARN] voice transform skipped: {exc}")
+
         ok = merge_audio(silent_path, audio_path, output_video)
         for p in (silent_path, audio_path):
             if os.path.exists(p):
@@ -158,9 +175,9 @@ def open_video_writer(
     )
 
     if silent_path.endswith("_silent.mp4"):
-        audio_path = silent_path.replace("_silent.mp4", "_audio.aac")
+        audio_path = silent_path.replace("_silent.mp4", "_audio.wav")
     else:
-        audio_path = os.path.splitext(silent_path)[0] + "_audio.aac"
+        audio_path = os.path.splitext(silent_path)[0] + "_audio.wav"
 
     return cap, writer, fps, width, height, total, audio_path
 

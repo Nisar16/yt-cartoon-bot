@@ -1,5 +1,5 @@
-"""
-Full-frame cel cartoon — flat LAB colors + independent line art (no ML).
+﻿"""
+Full-frame cel cartoon â€” flat LAB colors + independent line art (no ML).
 
 Tom & Jerry / classic American cel look. Temporal K-means seeding for stable video.
 """
@@ -91,7 +91,7 @@ def cartoonify_video_toon(input_video: str, output_video: str) -> str | None:
 
     base = os.path.splitext(output_video)[0]
     silent_path = base + "_silent.mp4"
-    audio_path = base + "_audio.aac"
+    audio_path = base + "_audio.wav"
 
     has_audio = extract_audio(input_video, audio_path)
 
