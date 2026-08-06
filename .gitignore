@@ -53,3 +53,42 @@ Desktop.ini
 
 # Misc
 New folder/
+# GFPGAN / AI models
+storage/models/
+*.onnx
+
+# Generated outputs
+storage/shorts_output/
+storage/temp_clips/
+
+# Generated media
+*.mp4
+*.wav
+*.jpg
+*.jpeg
+*.png
+*.bak
+
+# Logs
+*.log
+_agent_out*.txt
+_test*.log
+# Generated video pipeline files
+storage/downloads/
+storage/shorts_output/
+storage/temp_clips/
+storage/transcripts/
+
+# AI model weights
+storage/models/
+*.onnx
+
+# Generated logs
+*.log
+_agent_out*.txt
+_test*.log
+
+# Media backups
+*.mp4
+*.wav
+*.bak

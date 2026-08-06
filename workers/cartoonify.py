@@ -27,6 +27,13 @@ def cartoonify_video(input_video: str, output_video: str) -> str | None:
     backend = os.getenv("CARTOON_BACKEND_OVERRIDE", CARTOON_BACKEND or "toon").strip().lower()
     print(f"Cartoon backend: {backend}")
 
+    try:
+        from workers.face_prelift import install_pipeline_hooks
+
+        install_pipeline_hooks()
+    except Exception as exc:
+        print(f"  [WARN] face side-profile hooks skipped ({str(exc)[:100]})")
+
     if backend in ("pro", "whitebox", "hybrid", "animegan2"):
         from utils.ml_bootstrap import warmup_cartoon_models
 

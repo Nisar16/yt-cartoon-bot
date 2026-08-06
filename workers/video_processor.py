@@ -23,19 +23,109 @@ from workers.transcriber import output_language_for
 #  HELPERS
 # ─────────────────────────────────────────────
 
+# Heuristic average glyph width for the bold sans font used in drawtext,
+# expressed as a fraction of fontsize. Bold caps run wide, so this is
+# deliberately a bit generous (safer to under-fit than to overflow).
+_AVG_CHAR_WIDTH_RATIO = 0.62
+# Keep this fraction of the frame clear on each side so text never touches
+# (let alone crosses) the video edges.
+_SIDE_MARGIN_RATIO = 0.06
+
+
+def _text_width(s: str, fontsize: int) -> float:
+    """Rough estimated pixel width of a string at a given fontsize."""
+    return len(s) * fontsize * _AVG_CHAR_WIDTH_RATIO
+
+
+def _wrap_to_width(words: list, fontsize: int, max_width: float):
+    """Greedily wrap words into lines that each fit within max_width at the
+    given fontsize. Returns None if a single word alone can't fit (caller
+    should try a smaller fontsize)."""
+    if not words:
+        return []
+
+    lines = []
+    current = []
+
+    for word in words:
+        candidate = " ".join(current + [word])
+        if not current or _text_width(candidate, fontsize) <= max_width:
+            current.append(word)
+        else:
+            lines.append(" ".join(current))
+            current = [word]
+
+    if current:
+        lines.append(" ".join(current))
+
+    # If any single line still doesn't fit (one very long word), this
+    # fontsize/width combo doesn't work — let the caller try a smaller size.
+    for ln in lines:
+        if _text_width(ln, fontsize) > max_width * 1.1:
+            return None
+
+    return lines
+
+
+def fit_hook(hook: str, canvas_width: int = 1080):
+    """
+    Wrap the hook into 1-4 lines and pick a font size + starting Y so the
+    text is guaranteed to stay inside the frame horizontally, regardless of
+    word length/count. Returns (lines: list[str], fontsize: int, y: int).
+
+    Unlike a single joined "\\n" string, the caller renders each returned
+    line as its own drawtext filter — this avoids FFmpeg filtergraph escaping
+    ambiguity around embedded newlines entirely.
+    """
+    hook = (hook or "").strip()
+    if not hook:
+        return [], 60, 140
+
+    words = hook.split()
+    max_width = canvas_width * (1 - 2 * _SIDE_MARGIN_RATIO)
+
+    # (fontsize, max lines allowed, starting Y) — tried largest/fewest-lines
+    # first, falling back to smaller text / more lines only if it doesn't fit.
+    candidates = [
+        (70, 1, 150),
+        (66, 2, 140),
+        (58, 2, 130),
+        (58, 3, 120),
+        (50, 3, 110),
+        (44, 3, 105),
+        (40, 4, 100),
+        (34, 4, 95),
+    ]
+
+    for fontsize, max_lines, y in candidates:
+        lines = _wrap_to_width(words, fontsize, max_width)
+        if lines and len(lines) <= max_lines:
+            return lines, fontsize, y
+
+    # Last resort: smallest size, however many lines it takes (capped at 4)
+    # so we never crash — this only triggers on pathologically long hooks.
+    fontsize = 30
+    lines = _wrap_to_width(words, fontsize, max_width) or [hook]
+    return lines[:4], fontsize, 90
+
+
 def escape_text(text: str) -> str:
     """Make a string safe for FFmpeg drawtext=text='...'.
 
     Apostrophes cannot be reliably escaped inside single-quoted drawtext
     values on Windows filtergraphs - they terminate the quote early and
     cascade into Invalid argument / broken subtitles= paths. Strip them.
+
+    NOTE: this is applied per rendered line (see fit_hook) — it does not
+    need to handle embedded newlines, since multi-line hooks are rendered
+    as separate stacked drawtext filters instead of a "\\n"-joined string.
     """
     if text is None:
         return ""
     s = str(text)
     for ch in ("'", '’', '‘', '`', '´', '"', '“', '”'):
         s = s.replace(ch, "")
-    s = s.replace('\n', " ").replace('\r', " ")
+    s = s.replace('\r', "").replace('\n', " ")
     s = (
         s.replace('\\', '\\\\')
         .replace(':', '\\:')
@@ -221,6 +311,41 @@ def _build_layout_filter(width: int, height: int) -> str:
     )
 
 
+def _build_hook_filter(hook_lines, fontsize: int, y: int, in_stream: str, out_stream: str) -> str:
+    """
+    Render the hook as one drawtext filter PER LINE, stacked vertically.
+    This sidesteps FFmpeg filtergraph newline-escaping entirely (a literal
+    "\\n" inside text='...' is parsed as an escaped 'n', not a line break —
+    that mismatch was silently mangling multi-line hooks). Each line is
+    independently centered, so it also can't drift off-center.
+    """
+    if not hook_lines:
+        # No hook text — just pass the stream through unchanged.
+        return f"[{in_stream}]null[{out_stream}];"
+
+    line_height = int(fontsize * 1.15)
+    parts = []
+    stream_in = in_stream
+
+    for i, line in enumerate(hook_lines):
+        is_last = i == len(hook_lines) - 1
+        stream_out = out_stream if is_last else f"hook{i}"
+        line_y = y + i * line_height
+        parts.append(
+            f"[{stream_in}]drawtext="
+            f"fontfile='C\\:/Windows/Fonts/arialbd.ttf':"
+            f"text='{line}':"
+            f"fontsize={fontsize}:"
+            f"fontcolor=yellow:borderw=4:"
+            f"x=(w-text_w)/2:"
+            f"y={line_y}:"
+            f"enable='lt(t\\,7)'[{stream_out}];"
+        )
+        stream_in = stream_out
+
+    return "".join(parts)
+
+
 # ─────────────────────────────────────────────
 #  MAIN SHORT CREATOR
 # ─────────────────────────────────────────────
@@ -230,7 +355,7 @@ def create_shorts(
     highlights,
     video_id,
     transcript,
-    channel_name="YourChannel",
+    channel_name="Animix Studio",
     add_subtitles=True,
     start_index: int = 0,
 ):
@@ -284,8 +409,12 @@ def create_shorts(
             f"  Language: spoken={source_lang} captions/meta={meta_lang}"
         )
         print("  Generating metadata (SEO title/tags)...")
+        hook_hint = (clip.get("hook_hint") or "").strip() or None
         metadata = generate_metadata(
-            clip_text, part_number=short_num, language=meta_lang
+            clip_text,
+            part_number=short_num,
+            language=meta_lang,
+            hook_hint=hook_hint,
         )
         if isinstance(metadata, dict):
             metadata["source_language"] = source_lang
@@ -295,13 +424,20 @@ def create_shorts(
         print("  Muxing final short (FFmpeg overlays)...")
         # ── Hook text ─────────────────────────────────────────────────────
         # Prefer LLM/local SEO hook from metadata; fall back to random bank.
-        # escape_text strips apostrophes (e.g. WON'T) that break FFmpeg drawtext.
+        # fit_hook wraps to the ACTUAL canvas width so it can never overflow
+        # the frame, and returns separate lines (see _build_hook_filter) —
+        # escape_text is applied per line, after wrapping.
         hook_raw = (metadata or {}).get("hook") or generate_hook(clip_text)
-        hook = escape_text(hook_raw)
-        if not hook:
-            hook = escape_text(generate_hook(clip_text))
+        hook_lines, hook_size, hook_y = fit_hook(hook_raw, canvas_width=width)
+        if not hook_lines:
+            hook_lines, hook_size, hook_y = fit_hook(
+                generate_hook(clip_text), canvas_width=width
+            )
+        hook_lines = [escape_text(line) for line in hook_lines if line.strip()]
+
         part_escaped = escape_text(part_text)
-        channel_escaped = escape_text(f"@{channel_name}")
+        channel_display = (channel_name or "Animix Studio").strip().lstrip("@").strip()
+        channel_escaped = escape_text(f"@{channel_display}")
 
         if add_subtitles:
             sub_filter  = _build_subtitle_filter(subtitle_file, "v0", "v1")
@@ -309,6 +445,8 @@ def create_shorts(
         else:
             sub_filter  = ""
             last_stream = "v0"
+
+        hook_filter = _build_hook_filter(hook_lines, hook_size, hook_y, "p0", "v0")
 
         filter_complex = (
             _build_layout_filter(width, height)
@@ -318,12 +456,7 @@ def create_shorts(
             f"text='{part_escaped}':"
             f"fontsize=52:fontcolor=white:borderw=3:"
             f"x=(w-text_w)/2:y=80[p0];"
-            + f"[p0]drawtext="
-            f"fontfile='C\\:/Windows/Fonts/arialbd.ttf':"
-            f"text='{hook}':"
-            f"fontsize=70:fontcolor=yellow:borderw=4:"
-            f"x=(w-text_w)/2:y=150:"
-            f"enable='lt(t\\,2.5)'[v0];"
+            + hook_filter
             + sub_filter
             + f"[{last_stream}]drawtext="
             f"fontfile='C\\:/Windows/Fonts/arial.ttf':"
@@ -366,6 +499,7 @@ def create_shorts(
             "-preset", FFMPEG_PRESET,
             "-crf", str(FINAL_CRF),
             "-c:a", "aac",
+            "-ar", "48000",
             "-b:a", "192k",
             "-vsync", "cfr",
             "-movflags", "+faststart",

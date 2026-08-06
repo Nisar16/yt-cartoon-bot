@@ -1,5 +1,17 @@
 """
-Highlight detector — two modes, one consistent interface.
+Highlight detector — three modes, one consistent interface.
+
+AI (default)
+  Sends the timestamped transcript (after intro/outro skip) to a free LLM
+  (Groq → OpenRouter → Gemini → OpenAI). The model picks viral-worthy clips
+  where each clip is a complete conversation / story beat — not fixed length.
+  Boring filler is skipped. Falls back to smart mode if the LLM fails.
+
+MANUAL
+  You define each clip in storage/manual_clips/{video_id}.json with start, end,
+  and an optional hook_hint. The AI uses the hint + transcript to write a
+  matching on-screen hook and SEO metadata. Intro/outro skip is ignored for
+  clip boundaries (times are absolute in the source video).
 
 SEQUENTIAL
   Cuts the video into back-to-back clips of the requested length. Every
@@ -17,12 +29,11 @@ SMART
   is scored by energy, keyword density, and emotional cues; the top-N
   blocks are returned. Ideal for podcasts, interviews, stand-up, debates.
 
-Both modes:
-  • Respect intro_skip / outro_skip.
+All modes:
+  • Respect intro_skip / outro_skip (set INTRO_SKIP_SECONDS / OUTRO_SKIP_SECONDS in .env).
   • Never exceed max_clips.
   • Return clips sorted by start time so the encoder processes them in order.
-  • Fall back gracefully: if not enough clips pass the quality filter,
-    lower the threshold and retry rather than returning an empty list.
+  • Fall back gracefully if primary detection returns nothing.
 """
 
 from __future__ import annotations
@@ -41,11 +52,14 @@ class Segment(TypedDict):
     text:  str
 
 
-class Highlight(TypedDict):
+class Highlight(TypedDict, total=False):
     start: float
     end:   float
     text:  str
     score: float
+    hook_hint: str
+    reason: str
+    blocks: str
 
 
 # ---------------------------------------------------------------------------
@@ -434,6 +448,29 @@ def detect_highlights(
     if end_limit <= start_limit:
         end_limit = total_dur  # safety: if the skips overlap, ignore them
 
+    if mode == "manual":
+        from workers.manual_highlight_detector import detect_manual_highlights
+
+        highlights = detect_manual_highlights(
+            segments,
+            video_path=video_path,
+            total_dur=total_dur,
+        )
+        if not highlights:
+            print("[highlight_detector] Manual mode returned nothing.")
+        print(
+            f"[highlight_detector] mode=manual  found={len(highlights)}  "
+            f"(absolute timestamps, intro/outro skip not applied to clips)"
+        )
+        for i, h in enumerate(highlights, 1):
+            dur = h["end"] - h["start"]
+            extra = f"  hook_hint={h['hook_hint'][:40]!r}" if h.get("hook_hint") else ""
+            print(
+                f"  clip {i:2d}: {h['start']:7.1f}s – {h['end']:7.1f}s  "
+                f"({dur:.0f}s){extra}  {h['text'][:60].strip()!r}"
+            )
+        return highlights
+
     # Normalise and filter segments to the usable window.
     usable: list[Segment] = [
         {"start": float(s["start"]), "end": float(s["end"]), "text": s["text"].strip()}
@@ -445,12 +482,28 @@ def detect_highlights(
         print("[highlight_detector] No usable segments in the usable window.")
         return []
 
-    if mode == "sequential":
+    if mode == "ai":
+        from workers.ai_highlight_detector import detect_ai_highlights
+
+        min_viral = float(settings.get("ai_min_viral_score", 0.55))
+        highlights = detect_ai_highlights(
+            usable,
+            start_limit=start_limit,
+            end_limit=end_limit,
+            min_len=min_len,
+            max_len=max_len,
+            max_clips=max_clips,
+            min_viral_score=min_viral,
+        )
+        if not highlights:
+            print("[highlight_detector] AI mode returned nothing; falling back to smart.")
+            highlights = _smart(usable, start_limit, end_limit, min_len, max_len, max_clips)
+    elif mode == "sequential":
         highlights = _sequential(usable, start_limit, end_limit, min_len, max_len, max_clips)
     else:
         highlights = _smart(usable, start_limit, end_limit, min_len, max_len, max_clips)
 
-    if not highlights:
+    if not highlights and mode != "manual":
         # Last-resort fallback: equal-length windows with no quality gating.
         print("[highlight_detector] Primary detection returned nothing; falling back to sequential.")
         highlights = _sequential(usable, start_limit, end_limit, min_len, max_len, max_clips)
@@ -458,12 +511,17 @@ def detect_highlights(
     print(
         f"[highlight_detector] mode={mode}  found={len(highlights)}  "
         f"window={start_limit:.0f}s–{end_limit:.0f}s  "
-        f"clip={min_len:.0f}–{max_len:.0f}s"
+        + ("" if mode == "manual" else f"clip={min_len:.0f}–{max_len:.0f}s")
     )
     for i, h in enumerate(highlights, 1):
         dur = h["end"] - h["start"]
-        print(f"  clip {i:2d}: {h['start']:7.1f}s – {h['end']:7.1f}s  "
-              f"({dur:.0f}s)  score={h.get('score', 0):.3f}  "
-              f"{h['text'][:60].strip()!r}")
+        extra = ""
+        if h.get("hook_hint"):
+            extra = f"  hook_hint={h['hook_hint'][:40]!r}"
+        print(
+            f"  clip {i:2d}: {h['start']:7.1f}s – {h['end']:7.1f}s  "
+            f"({dur:.0f}s)  score={h.get('score', 0):.3f}{extra}  "
+            f"{h['text'][:60].strip()!r}"
+        )
 
     return highlights

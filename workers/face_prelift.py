@@ -1,8 +1,9 @@
 """
 Face-region lighting prep + side-profile oval helpers.
 
-Used by the global cartoon path so we can lift podcast side-light on faces
-without washing the whole scene (and without editing locked animegan files).
+Global cartoon fixture: lift side-lit faces inside landmark ovals without
+washing the whole scene. Geometry-based (yaw / ear asymmetry) — not tied to
+any single video or content type.
 """
 
 from __future__ import annotations

@@ -107,6 +107,11 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Non-interactive (uses --account or the only connected account)",
     )
+    parser.add_argument(
+        "--ignore-daily-limit",
+        action="store_true",
+        help="Ignore INSTAGRAM_DAILY_UPLOAD_LIMIT for this run",
+    )
     args = parser.parse_args(argv)
 
     if args.dry_run:
@@ -115,6 +120,7 @@ def main(argv: list[str] | None = None) -> int:
             limit=args.limit,
             dry_run=True,
             force=args.force,
+            ignore_daily_limit=args.ignore_daily_limit,
         )
         return 0
 
@@ -129,6 +135,7 @@ def main(argv: list[str] | None = None) -> int:
         force=args.force,
         delete_after=args.delete,
         account=account,
+        ignore_daily_limit=args.ignore_daily_limit,
     )
     return 0
 

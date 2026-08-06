@@ -1,9 +1,4 @@
-"""
-AnimeGANv2 â€” single-pass full-frame cartoon (no crop paste, no mouth refine).
 
-Crop/paste/refine caused horizontal seams and ghost mouths on landscape video.
-Use whitebox backend for podcast clips with face blending; animegan2 (default) for clean full-frame cartoon.
-"""
 
 from __future__ import annotations
 
@@ -226,6 +221,347 @@ def _prelift_face_regions(bgr: np.ndarray) -> np.ndarray:
     return out
 
 
+
+
+def _estimate_face_yaw_deg(lm: dict) -> float:
+    """Rough yaw from nose/ears (with profile fallbacks) — geometry only."""
+    import math
+
+    nose = lm.get(1) or lm.get(4)
+    l_ear, r_ear = lm.get(234), lm.get(454)
+    xs = [p[0] for p in lm.values()] if lm else []
+    ys = [p[1] for p in lm.values()] if lm else []
+    face_w = float(max(xs) - min(xs)) if xs else 0.0
+    face_h = float(max(ys) - min(ys)) if ys else 0.0
+
+    # Stacked ears (same x, large dy) = classic side-profile landmark failure mode.
+    if l_ear and r_ear and face_h > 1.0:
+        ear_dx = abs(float(r_ear[0]) - float(l_ear[0]))
+        ear_dy = abs(float(r_ear[1]) - float(l_ear[1]))
+        if ear_dx < max(6.0, face_w * 0.08) and ear_dy > max(20.0, face_h * 0.25):
+            if nose is not None and face_w > 1.0:
+                mid_x = (max(xs) + min(xs)) / 2.0
+                return -40.0 if float(nose[0]) < mid_x else 40.0
+            return 40.0
+
+    if nose and l_ear and r_ear:
+        ear_w = abs(float(r_ear[0]) - float(l_ear[0]))
+        if ear_w >= 1.0:
+            mid_x = (float(l_ear[0]) + float(r_ear[0])) / 2.0
+            ratio = (float(nose[0]) - mid_x) / (ear_w / 2.0)
+            yaw = math.degrees(math.asin(max(-1.0, min(1.0, ratio))))
+            left_d = abs(float(nose[0]) - float(l_ear[0]))
+            right_d = abs(float(nose[0]) - float(r_ear[0]))
+            asym = max(left_d, right_d) / max(min(left_d, right_d), 1e-6)
+            if asym > 2.2 and abs(yaw) < 28.0:
+                yaw = 40.0 if left_d > right_d else -40.0
+            return yaw
+
+    if nose is None or face_w < 1.0:
+        return 0.0
+    mid_x = (max(xs) + min(xs)) / 2.0
+    ratio = (float(nose[0]) - mid_x) / (face_w / 2.0)
+    return math.degrees(math.asin(max(-1.0, min(1.0, ratio)))) * 1.35
+
+
+def _side_fullframe_fix_enabled() -> tuple[bool, float, float]:
+    """No-paste side fix knobs. Separate from the old crop-paste side path."""
+    try:
+        from config.settings import (
+            FACE_SIDE_FULLFRAME_FIX,
+            FACE_SIDE_MAX_YAW,
+            FACE_SIDE_MIN_YAW,
+        )
+
+        return (
+            bool(FACE_SIDE_FULLFRAME_FIX),
+            float(FACE_SIDE_MIN_YAW),
+            float(FACE_SIDE_MAX_YAW),
+        )
+    except Exception:
+        return True, 28.0, 56.0
+
+
+def deflate_fullframe_face_chalk(styled: np.ndarray, source: np.ndarray) -> np.ndarray:
+    """Tone-correct chalk + side-profile mud in full-frame paprika (no paste).
+
+    Same cartoon pixels only — never pastes a second face layer. On angled
+    heads (yaw band) uses a stronger chalk/mud pull inside a profile-aware oval.
+    """
+    if styled is None or styled.size == 0:
+        return styled
+    try:
+        from workers.face_cartoon_overlay import (
+            _face_oval_mask,
+            begin_frame,
+            detect_all_faces,
+        )
+    except Exception:
+        return styled
+    try:
+        begin_frame(source)
+        faces = detect_all_faces(source)
+    except Exception:
+        faces = []
+    if not faces:
+        return styled
+
+    side_on, yaw_min, yaw_max = _side_fullframe_fix_enabled()
+    out = styled
+    h, w = out.shape[:2]
+    for lm in faces:
+        yaw = abs(_estimate_face_yaw_deg(lm))
+        is_side = side_on and (yaw >= max(18.0, yaw_min - 6.0))
+        expand = 1.16 if is_side else 1.10
+        try:
+            from workers.face_prelift import profile_aware_oval_mask
+
+            soft, hard = profile_aware_oval_mask(h, w, lm, expand=expand)
+        except Exception:
+            soft, hard = _face_oval_mask(h, w, lm, expand=expand)
+        sel = hard > 127
+        if int(sel.sum()) < 60:
+            continue
+
+        lab = cv2.cvtColor(out, cv2.COLOR_BGR2LAB).astype(np.float32)
+        L = lab[:, :, 0]
+        a = lab[:, :, 1]
+        b = lab[:, :, 2]
+        face_L = L[sel]
+        med = float(np.percentile(face_L, 55))
+        p25 = float(np.percentile(face_L, 25))
+        p90 = float(np.percentile(face_L, 90))
+        chroma = np.hypot(a - 128.0, b - 128.0)
+        face_chroma = float(np.median(chroma[sel]))
+        alpha = soft.astype(np.float32) / 255.0
+
+        # --- chalk / white polygon pull (stronger on side profiles) ---
+        chalk_thr = max(148.0 if is_side else 155.0, med + (16.0 if is_side else 22.0))
+        chalk = sel & (L > chalk_thr) & (chroma < max(20.0, face_chroma * 0.90))
+        if not chalk.any() and p90 > (160.0 if is_side else 170.0):
+            chalk = sel & (L > max(158.0, p90 - 10.0))
+        chalk_amt = 0.92 if is_side else 0.85
+        if chalk.any():
+            pull = np.clip((L - (med + 10.0)) / 36.0, 0.0, 1.0) * alpha
+            pull = pull * chalk.astype(np.float32)
+            target = float(np.clip(med + (6.0 if is_side else 8.0), 108.0, 148.0))
+            L = L * (1.0 - pull * chalk_amt) + target * (pull * chalk_amt)
+            a = a + (134.0 - a) * pull * (0.45 if is_side else 0.35)
+            b = b + (138.0 - b) * pull * (0.45 if is_side else 0.35)
+
+        # --- charcoal / muddy cheek lift (side profiles mainly) ---
+        if is_side or p25 < 95.0:
+            mud_thr = 108.0 if is_side else 95.0
+            mud = sel & (L < mud_thr)
+            if mud.any():
+                mud_target = float(np.clip(med + (4.0 if is_side else 2.0), 112.0, 142.0))
+                depth = np.clip((mud_thr - L) / 50.0, 0.0, 1.0) * alpha
+                depth = depth * mud.astype(np.float32)
+                depth = cv2.GaussianBlur(depth, (0, 0), 5.0 if is_side else 3.5)
+                amt = 0.78 if is_side else 0.55
+                L = L * (1.0 - depth * amt) + mud_target * (depth * amt)
+                # keep a bit of warm chroma so lifted mud doesn't go grey
+                a = a + (132.0 - a) * depth * 0.25
+                b = b + (136.0 - b) * depth * 0.28
+
+        # --- mild edge halo kill on side silhouettes (white fringe) ---
+        if is_side:
+            edge = cv2.morphologyEx(hard, cv2.MORPH_GRADIENT, np.ones((5, 5), np.uint8))
+            fringe = (edge > 0) & (L > 170.0) & (chroma < 22.0)
+            if fringe.any():
+                ring = alpha * fringe.astype(np.float32) * 0.65
+                L = L * (1.0 - ring) + med * ring
+
+        lab[:, :, 0] = np.clip(L, 0, 255)
+        lab[:, :, 1] = np.clip(a, 0, 255)
+        lab[:, :, 2] = np.clip(b, 0, 255)
+        out = cv2.cvtColor(lab.astype(np.uint8), cv2.COLOR_LAB2BGR)
+    return out
+
+
+
+def repair_fullframe_faces(styled: np.ndarray, source: np.ndarray) -> np.ndarray:
+    """Global post-paprika face clarity by shot type — never pastes a face.
+
+    Editor rules (any video):
+      - Keep one full-frame cartoon (no oval sticker).
+      - Side / three-quarter: lift charcoal mud + chalk + fringe.
+      - Far / group: gentle midtone lift + light unsharp inside ovals only.
+      - Close frontal: chalk + mild mud only.
+    """
+    try:
+        from config.settings import FACE_FULLFRAME_CLARITY
+        if not FACE_FULLFRAME_CLARITY:
+            return deflate_fullframe_face_chalk(styled, source)
+    except Exception:
+        pass
+
+    if styled is None or styled.size == 0:
+        return styled
+    try:
+        from workers.face_cartoon_overlay import (
+            _face_oval_mask,
+            begin_frame,
+            detect_all_faces,
+        )
+    except Exception:
+        return styled
+    try:
+        begin_frame(source)
+        faces = detect_all_faces(source)
+    except Exception:
+        faces = []
+    if not faces:
+        return styled
+
+    # Shot classification from geometry only.
+    scales = []
+    yaws = []
+    for lm in faces:
+        xs = [p[0] for p in lm.values()]
+        ys = [p[1] for p in lm.values()]
+        if not xs:
+            continue
+        side = float(max(max(xs) - min(xs), max(ys) - min(ys)))
+        scales.append(side / float(min(styled.shape[0], styled.shape[1])))
+        yaws.append(abs(_estimate_face_yaw_deg(lm)))
+    if not scales:
+        return deflate_fullframe_face_chalk(styled, source)
+
+    n = len(scales)
+    max_scale = max(scales)
+    group = n >= 3 or (n >= 2 and max_scale < 0.30)
+    far_shot = max_scale < 0.18 or group
+    side_shot = any(y >= 22.0 for y in yaws)
+
+    # Always run chalk path first (also does side mud when yaw in band).
+    # Temporarily widen side band by treating extreme yaw as side via estimator.
+    out = deflate_fullframe_face_chalk(styled, source)
+
+    h, w = out.shape[:2]
+    for i, lm in enumerate(faces):
+        yaw = yaws[i] if i < len(yaws) else 0.0
+        scale = scales[i] if i < len(scales) else 0.0
+        is_side = yaw >= 22.0
+        is_far = scale < 0.18 or (group and scale < 0.28)
+        expand = 1.14 if is_side else (1.08 if is_far else 1.10)
+        try:
+            from workers.face_prelift import profile_aware_oval_mask
+
+            soft, hard = profile_aware_oval_mask(h, w, lm, expand=expand)
+        except Exception:
+            soft, hard = _face_oval_mask(h, w, lm, expand=expand)
+        sel = hard > 127
+        if int(sel.sum()) < 40:
+            continue
+        alpha = soft.astype(np.float32) / 255.0
+        lab = cv2.cvtColor(out, cv2.COLOR_BGR2LAB).astype(np.float32)
+        L = lab[:, :, 0]
+        a = lab[:, :, 1]
+        b = lab[:, :, 2]
+        face_L = L[sel]
+        med = float(np.percentile(face_L, 55))
+        p30 = float(np.percentile(face_L, 30))
+
+        # Universal mud lift — audit showed ~all faces muddy after paprika.
+        mud_thr = 115.0 if (is_side or is_far) else 105.0
+        mud = sel & (L < mud_thr)
+        if mud.any():
+            target = float(np.clip(med + (8.0 if is_far else 5.0), 118.0, 148.0))
+            depth = np.clip((mud_thr - L) / 55.0, 0.0, 1.0) * alpha
+            depth = depth * mud.astype(np.float32)
+            depth = cv2.GaussianBlur(depth, (0, 0), 6.0 if is_side else 4.0)
+            amt = 0.88 if is_side else (0.80 if is_far else 0.70)
+            L = L * (1.0 - depth * amt) + target * (depth * amt)
+            a = a + (133.0 - a) * depth * 0.30
+            b = b + (137.0 - b) * depth * 0.32
+
+        # Far/group: tiny unsharp inside oval so features don't vanish.
+        if is_far or group:
+            lab[:, :, 0] = np.clip(L, 0, 255)
+            lab[:, :, 1] = np.clip(a, 0, 255)
+            lab[:, :, 2] = np.clip(b, 0, 255)
+            tmp = cv2.cvtColor(lab.astype(np.uint8), cv2.COLOR_LAB2BGR)
+            blur = cv2.GaussianBlur(tmp, (0, 0), 1.2)
+            sharp = cv2.addWeighted(tmp, 1.35, blur, -0.35, 0)
+            a3 = alpha[..., None]
+            out = np.clip(
+                out.astype(np.float32) * (1.0 - a3) + sharp.astype(np.float32) * a3,
+                0,
+                255,
+            ).astype(np.uint8)
+            continue
+
+        # Side close: extra midtone open if still crushed.
+        if is_side and p30 < 100.0:
+            lift = np.clip((105.0 - L) / 40.0, 0.0, 1.0) * alpha * 0.45
+            L = np.clip(L + lift * 18.0, 0, 255)
+
+        lab[:, :, 0] = np.clip(L, 0, 255)
+        lab[:, :, 1] = np.clip(a, 0, 255)
+        lab[:, :, 2] = np.clip(b, 0, 255)
+        out = cv2.cvtColor(lab.astype(np.uint8), cv2.COLOR_LAB2BGR)
+
+    return out
+
+
+def _scene_max_side_for_frame(
+    bgr: np.ndarray,
+    faces: list | None = None,
+    *,
+    apply_face_enhance: bool = False,
+) -> int:
+    """Pick scene resolution from shot type (global, any video).
+
+    Close/solo faces → higher side. Wide group / many small faces → even
+    higher so far faces keep a little structure without any crop-paste.
+    """
+    base = int(ANIMEGAN_MAX_SIDE)
+    try:
+        from config.settings import (
+            ANIMEGAN_FACE_HEAVY_FRAC,
+            ANIMEGAN_SCENE_MAX_SIDE_FACE,
+            ANIMEGAN_SCENE_MAX_SIDE_GROUP,
+        )
+        hi = int(ANIMEGAN_SCENE_MAX_SIDE_FACE)
+        group_hi = int(ANIMEGAN_SCENE_MAX_SIDE_GROUP)
+    except Exception:
+        return base
+
+    if not faces:
+        return base
+    h, w = bgr.shape[:2]
+    area = float(max(h * w, 1))
+    scales = []
+    for lm in faces:
+        xs = [p[0] for p in lm.values()]
+        ys = [p[1] for p in lm.values()]
+        if not xs:
+            continue
+        side = float(max(max(xs) - min(xs), max(ys) - min(ys)))
+        scales.append(side / float(min(h, w)))
+        frac = (max(xs) - min(xs)) * (max(ys) - min(ys)) / area
+        if frac >= float(ANIMEGAN_FACE_HEAVY_FRAC):
+            hi = max(hi, int(ANIMEGAN_SCENE_MAX_SIDE_FACE))
+    if not scales:
+        return base
+    # Group / far: bump resolution so paprika has more pixels per face.
+    if len(scales) >= 3 or (len(scales) >= 2 and max(scales) < 0.28):
+        return max(base, group_hi, hi)
+    if max(scales) >= 0.17 or any(
+        (max(p[0] for p in lm.values()) - min(p[0] for p in lm.values()))
+        * (max(p[1] for p in lm.values()) - min(p[1] for p in lm.values()))
+        / area
+        >= float(ANIMEGAN_FACE_HEAVY_FRAC)
+        for lm in faces
+        if lm
+    ):
+        return max(base, hi)
+    if max(scales) < 0.17:
+        return max(base, group_hi)
+    return base
+
+
 def stylize_full_frame(
     bgr: np.ndarray,
     model: Generator,
@@ -417,7 +753,16 @@ class AnimeganStylizer:
             # Use cached version â€” saves GPU call on static/talking-head frames.
             # Face enhance always runs on top with the current source frame so
             # faces are never stale even when the background is cached.
-            out = stylize_full_frame_cached(bgr, self.model, self.device)
+            try:
+                from workers.face_cartoon_overlay import begin_frame, detect_all_faces
+
+                begin_frame(bgr)
+                faces = detect_all_faces(bgr)
+            except Exception:
+                faces = []
+            max_side = _scene_max_side_for_frame(bgr, faces)
+            out = stylize_full_frame_cached(bgr, self.model, self.device, max_side=max_side)
+            out = repair_fullframe_faces(out, bgr)
         if not apply_face_enhance:
             return out
         from workers.face_cartoon_overlay import begin_frame, end_frame
@@ -513,6 +858,8 @@ def cartoonify_video_animegan(
 
     print("Extracting audio...")
     has_audio = extract_audio(input_video, audio_path)
+    if os.path.exists(audio_path):
+        print("Audio size:", os.path.getsize(audio_path))
 
     try:
         cap, writer, fps, width, height, total, _ = open_video_writer(

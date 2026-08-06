@@ -35,7 +35,21 @@ def extract_audio(input_video: str, audio_path: str) -> bool:
         "-ac", "2",
         audio_path,
     ]
-    return subprocess.run(cmd, capture_output=True).returncode == 0
+    result = subprocess.run(
+    cmd,
+    capture_output=True,
+    text=True,
+)
+
+    if result.returncode != 0:
+        print("========== AUDIO EXTRACTION FAILED ==========")
+        print(result.stderr)
+        print("=============================================")
+        return False
+
+    print(f"Audio extracted -> {audio_path}")
+
+    return True
 
 
 def merge_audio(video_path: str, audio_path: str, output_path: str) -> bool:
@@ -52,7 +66,16 @@ def merge_audio(video_path: str, audio_path: str, output_path: str) -> bool:
         "-movflags", "+faststart",
         output_path,
     ]
-    return subprocess.run(cmd, capture_output=True).returncode == 0
+    result = subprocess.run(
+    cmd,
+    capture_output=True,
+    text=True,
+    )
+
+    if result.returncode != 0:
+        print(result.stderr)
+
+    return result.returncode == 0
 
 
 def finalize_video(

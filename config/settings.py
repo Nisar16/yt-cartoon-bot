@@ -68,6 +68,8 @@ SHORTS_OUTPUT_DIR = os.path.join(STORAGE_DIR, "shorts_output")
 TRANSCRIPTS_DIR = os.path.join(STORAGE_DIR, "transcripts")
 UPLOADS_DIR = os.path.join(STORAGE_DIR, "uploads")
 UPLOAD_HISTORY_FILE = os.path.join(UPLOADS_DIR, "uploaded_history.json")
+UPLOAD_DAILY_QUOTA_FILE = os.path.join(UPLOADS_DIR, "daily_upload_quota.json")
+UPLOAD_SESSION_FILE = os.path.join(UPLOADS_DIR, "upload_session.json")
 LOGS_DIR = os.path.join(BASE_DIR, "logs")
 UPLOAD_LOG_FILE = os.path.join(LOGS_DIR, "uploads.log")
 
@@ -105,7 +107,7 @@ SHORT_RESOLUTION = (1080, 1920)
 # Every backend's FACE is stylized the same way regardless of the above —
 # see workers/face_enhance.py (AnimeGAN face_paint_512_v2 portrait model by
 # default; DCT-Net available as an opt-in experiment, see DCTNET_ENABLED). 
-CARTOON_BACKEND = os.getenv("CARTOON_BACKEND", "animegan2")
+CARTOON_BACKEND = os.getenv("CARTOON_BACKEND", "hybrid")
 
 # Cel cartoon — flat LAB K-means + separate line art (DEFAULT, Tom & Jerry style)
 TOON_COLORS = int(os.getenv("TOON_COLORS", "8"))
@@ -138,7 +140,7 @@ TOON_SHARP = 1.0
 # detected and tracked independently (see MAX_TRACKED_FACES below) and gets
 # this same treatment, and frames with zero faces (b-roll, screen capture,
 # outdoor footage) simply skip face enhancement rather than erroring.
-FACE_ENHANCE_ENABLED = os.getenv("FACE_ENHANCE_ENABLED", "true").lower() in ("1", "true", "yes")
+FACE_ENHANCE_ENABLED = os.getenv("FACE_ENHANCE_ENABLED", "false").lower() in ("1", "true", "yes")
 FACE_OVERLAY_ENABLED = FACE_ENHANCE_ENABLED  # legacy alias
 FACE_PAINT_MODEL = os.getenv("FACE_PAINT_MODEL", "face_paint_512_v2")
 # Legacy — no longer used by the face_paint-based pipeline, kept only so old
@@ -181,7 +183,7 @@ ANIMEGAN_MAX_SIDE = int(os.getenv("ANIMEGAN_MAX_SIDE", "512"))
 # charcoal-muds cheeks; 640px on a 640×360 talking-head barely costs more
 # GPU time but keeps the base canvas cleaner so face enhance does less work.
 # Threshold 0.025: 640×360 podcast heads are often ~0.030 area fraction.
-ANIMEGAN_SCENE_MAX_SIDE_FACE = int(os.getenv("ANIMEGAN_SCENE_MAX_SIDE_FACE", "640"))
+ANIMEGAN_SCENE_MAX_SIDE_FACE = int(os.getenv("ANIMEGAN_SCENE_MAX_SIDE_FACE", "704"))
 # Min face-bbox area / frame area to trigger the higher scene resolution.
 # 640×360 podcast frames often land ~0.030; 0.035 never triggered 640px scene.
 ANIMEGAN_FACE_HEAVY_FRAC = float(os.getenv("ANIMEGAN_FACE_HEAVY_FRAC", "0.025"))
@@ -195,8 +197,8 @@ ANIMEGAN_FACE_INFER_SIZE = int(os.getenv("ANIMEGAN_FACE_INFER_SIZE", "512"))
 ANIMEGAN_BATCH_SIZE = int(os.getenv("ANIMEGAN_BATCH_SIZE", "2"))
 # Pre-stylize lighting: lift dark podcast shadows so paprika doesn't ink them black.
 # CLAHE on L channel + mild gamma (>1 brightens midtones). Set CLAHE=0 to disable.
-ANIMEGAN_SCENE_CLAHE = float(os.getenv("ANIMEGAN_SCENE_CLAHE", "2.0"))
-ANIMEGAN_SCENE_GAMMA = float(os.getenv("ANIMEGAN_SCENE_GAMMA", "1.15"))
+ANIMEGAN_SCENE_CLAHE = float(os.getenv("ANIMEGAN_SCENE_CLAHE", "0.9"))
+ANIMEGAN_SCENE_GAMMA = float(os.getenv("ANIMEGAN_SCENE_GAMMA", "1.05"))
 
 WHITEBOX_MAX_SIDE = int(os.getenv("WHITEBOX_MAX_SIDE", "896"))
 # Resolution cap used specifically by the pro backend's White-box scene pass.
@@ -272,14 +274,48 @@ FACE_LIGHTING_CLAHE = float(os.getenv("FACE_LIGHTING_CLAHE", "2.0"))
 FACE_LIGHTING_GAMMA = float(os.getenv("FACE_LIGHTING_GAMMA", "1.2"))
 # Soft CLAHE+gamma inside face ovals before full-frame paprika (helps side-lit
 # cheeks without washing the whole studio wall).
-FACE_REGION_PRELIFT = os.getenv("FACE_REGION_PRELIFT", "true").lower() in (
+FACE_REGION_PRELIFT = os.getenv("FACE_REGION_PRELIFT", "false").lower() in (
     "1",
     "true",
     "yes",
 )
+# Side-profile oval bias (ear/back-of-head) — landmark-geometry only.
+FACE_PROFILE_EXPAND = float(os.getenv("FACE_PROFILE_EXPAND", "0.22"))
+# Global side-profile fixture: safe paprika path for angled heads
+# (no frontal restore / DCT-Net / face_paint). Off disables the path.
+FACE_SIDE_PROFILE_ENABLED = os.getenv("FACE_SIDE_PROFILE_ENABLED", "false").lower() in (
+    "1",
+    "true",
+    "yes",
+)
+# No-paste side-profile repair inside full-frame paprika (chalk/mud only).
+FACE_SIDE_FULLFRAME_FIX = os.getenv("FACE_SIDE_FULLFRAME_FIX", "true").lower() in (
+    "1",
+    "true",
+    "yes",
+)
+# After full-frame paprika: in-place chalk/mud/clarity by shot type
+# (solo / side / far / group). Never pastes a second face layer.
+FACE_FULLFRAME_CLARITY = os.getenv("FACE_FULLFRAME_CLARITY", "true").lower() in (
+    "1",
+    "true",
+    "yes",
+)
+ANIMEGAN_SCENE_MAX_SIDE_GROUP = int(os.getenv("ANIMEGAN_SCENE_MAX_SIDE_GROUP", "768"))
+# Yaw bands (degrees): side path between MIN..MAX; beyond MAX skip enhance.
+FACE_SIDE_MIN_YAW = float(os.getenv("FACE_SIDE_MIN_YAW", "28"))
+FACE_SIDE_MAX_YAW = float(os.getenv("FACE_SIDE_MAX_YAW", "56"))
+FACE_SIDE_STRENGTH = float(os.getenv("FACE_SIDE_STRENGTH", "0.78"))
 # Crop paste blend: laplacian (seamless) | freq | alpha
 FACE_BLEND_MODE = os.getenv("FACE_BLEND_MODE", "laplacian").strip().lower()
 
+# PURE full-frame cartoon (no face oval paste). White hovering masks came from
+# crop-paste / restore layers — keep these false for a single animated look.
+FULL_FRAME_CARTOON_ONLY = os.getenv("FULL_FRAME_CARTOON_ONLY", "true").lower() in (
+    "1",
+    "true",
+    "yes",
+)
 # animegan2: full-frame paprika owns the face; crop paste is opt-in only.
 ANIMEGAN2_FACE_CROP_ENABLED = os.getenv("ANIMEGAN2_FACE_CROP_ENABLED", "false").lower() in (
     "1",
@@ -399,15 +435,28 @@ def effective_ml_max_side(width: int, height: int, configured_max: int) -> int:
 # INTELLIGENCE SETTINGS (NEW)
 # ==========================================
 
-# Manual skip (user-controlled)
-INTRO_SKIP_SECONDS = 196
-OUTRO_SKIP_SECONDS = 180
+# Manual intro/outro skip (seconds) — set in .env per channel/video style
+INTRO_SKIP_SECONDS = int(os.getenv("INTRO_SKIP_SECONDS", "0"))
+OUTRO_SKIP_SECONDS = int(os.getenv("OUTRO_SKIP_SECONDS", "0"))
 
-# Modes:
-# "sequential" → cut video in order
-# "smart" → use AI/text logic
-# HIGHLIGHT_MODE = "sequential"
-HIGHLIGHT_MODE = "smart"
+# Highlight detection mode:
+#   sequential — fixed windows, sentence-aligned
+#   smart      — rule-based topic/Q&A blocks
+#   ai         — LLM picks viral complete-conversation clips from transcript
+#   manual     — you define start/end + hook_hint in storage/manual_clips/{video_id}.json
+HIGHLIGHT_MODE = os.getenv("HIGHLIGHT_MODE", "ai").strip().lower()
+
+MANUAL_CLIPS_DIR = os.path.join(STORAGE_DIR, "manual_clips")
+# Optional override path (relative to project root or absolute)
+MANUAL_CLIPS_FILE = os.getenv("MANUAL_CLIPS_FILE", "").strip()
+# Optional inline JSON, e.g. [{"start":0,"end":51,"hook_hint":"MEGA SLOT DISEASE"}]
+MANUAL_CLIPS_JSON = os.getenv("MANUAL_CLIPS_JSON", "").strip()
+
+# AI highlight bounds (variable length — not fixed 40–60s)
+AI_HIGHLIGHT_MIN_SECONDS = float(os.getenv("AI_HIGHLIGHT_MIN_SECONDS", "35"))
+AI_HIGHLIGHT_MAX_SECONDS = float(os.getenv("AI_HIGHLIGHT_MAX_SECONDS", "180"))
+AI_HIGHLIGHT_MIN_VIRAL_SCORE = float(os.getenv("AI_HIGHLIGHT_MIN_VIRAL_SCORE", "0.55"))
+AI_HIGHLIGHT_MAX_CLIPS = int(os.getenv("AI_HIGHLIGHT_MAX_CLIPS", "0"))  # 0 = auto from duration
 
 # ==========================================
 # SYSTEM SETTINGS
@@ -557,6 +606,9 @@ AUTO_THUMBNAIL = os.getenv("AUTO_THUMBNAIL", "true").lower() in ("1", "true", "y
 AUTO_METADATA = os.getenv("AUTO_METADATA", "true").lower() in ("1", "true", "yes")
 AUTO_RETRY = os.getenv("AUTO_RETRY", "true").lower() in ("1", "true", "yes")
 UPLOAD_MAX_RETRIES = int(os.getenv("UPLOAD_MAX_RETRIES", "5"))
+# Max successful uploads per calendar day (local time). 0 = unlimited.
+YOUTUBE_DAILY_UPLOAD_LIMIT = int(os.getenv("YOUTUBE_DAILY_UPLOAD_LIMIT", "0"))
+INSTAGRAM_DAILY_UPLOAD_LIMIT = int(os.getenv("INSTAGRAM_DAILY_UPLOAD_LIMIT", "0"))
 
 YOUTUBE_CLIENT_SECRET = os.getenv(
     "YOUTUBE_CLIENT_SECRET",
@@ -624,16 +676,30 @@ def generate_video_settings(video_path):
     height = info["height"]
 
     min_short, max_short = get_short_length(duration)
+    mode = HIGHLIGHT_MODE
+    if mode == "ai":
+        min_short = AI_HIGHLIGHT_MIN_SECONDS
+        max_short = AI_HIGHLIGHT_MAX_SECONDS
+
+    max_clips = get_clip_limits(duration)
+    if mode == "ai" and AI_HIGHLIGHT_MAX_CLIPS > 0:
+        max_clips = AI_HIGHLIGHT_MAX_CLIPS
+    if mode == "manual":
+        try:
+            from workers.manual_highlight_detector import load_manual_clip_defs
+            max_clips = len(load_manual_clip_defs(video_path))
+        except Exception:
+            pass
 
     return {
         "duration": duration,
-        "max_clips": get_clip_limits(duration),
+        "max_clips": max_clips,
         "min_short_length": min_short,
         "max_short_length": max_short,
         "resolution": get_resolution(height),
 
-        # 👇 NEW USER-CONTROLLED SETTINGS
         "intro_skip": INTRO_SKIP_SECONDS,
         "outro_skip": OUTRO_SKIP_SECONDS,
-        "mode": HIGHLIGHT_MODE
+        "mode": mode,
+        "ai_min_viral_score": AI_HIGHLIGHT_MIN_VIRAL_SCORE,
     }

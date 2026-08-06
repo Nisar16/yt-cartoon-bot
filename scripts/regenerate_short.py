@@ -77,6 +77,7 @@ def regenerate_short(
         transcript,
         channel_name=channel_name,
         add_subtitles=True,
+        start_index=idx,  # keep output name video_id_short_{short_index}
     )
 
     if paths:

@@ -225,6 +225,13 @@ def warmup_cartoon_models(*, force: bool = False) -> bool:
     log_torch_device()
 
     try:
+        from workers.face_prelift import install_pipeline_hooks
+
+        install_pipeline_hooks()
+    except Exception as exc:
+        print(f"  [WARN] face side-profile hooks skipped ({str(exc)[:100]})")
+
+    try:
         # 1) TensorFlow first — must init before PyTorch on Windows
         if backend in ("clean", "pro", "whitebox", "hybrid"):
             from workers.whitebox_engine import load_whitebox
